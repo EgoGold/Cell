@@ -10,7 +10,7 @@ struct SetupView: View {
             VStack(alignment: .leading, spacing: 22) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(model.setupRunning ? "Setting up Cell…" : "Set up Cell").font(.largeTitle.weight(.bold))
-                    Text("Cell downloads and configures everything games need — Wine, the graphics translators, Windows, Steam and the usual runtimes. You don't have to choose anything; Cell picks the right engine for every game when it starts.")
+                    Text("Set up Wine, graphics, and Steam. Apple provides Rosetta and the Game Porting Toolkit directly.")
                         .font(.title3).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -32,12 +32,12 @@ struct SetupView: View {
                         Button {
                             model.runSetup()
                         } label: {
-                            Label("Set Up Everything", systemImage: "wand.and.stars").frame(minWidth: 200)
+                            Label(needsRosetta ? LocalizedStringKey("Install Rosetta") : "Run Setup", systemImage: "wand.and.stars").frame(minWidth: 200)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.extraLarge)
                         .keyboardShortcut(.defaultAction)
-                        Text(estimate).foregroundStyle(.secondary)
+                        if !needsRosetta { Text(estimate).foregroundStyle(.secondary) }
                         Spacer()
                         Button("Later") {
                             model.updateSettings { $0.setupCompleted = true }
@@ -55,6 +55,13 @@ struct SetupView: View {
         }
         .navigationTitle("Setup")
         .task { if !model.setupRunning { model.reloadSetup() } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if !model.setupRunning { model.reloadSetup() }
+        }
+    }
+
+    private var needsRosetta: Bool {
+        model.setupSteps.contains { $0.kind == .installRosetta && $0.needed }
     }
 
     private var estimate: String {
@@ -76,7 +83,7 @@ private struct SetupStepRow: View {
         HStack(alignment: .top, spacing: 14) {
             icon.frame(width: 24, height: 24).padding(.top, 2)
             VStack(alignment: .leading, spacing: 4) {
-                Text(step.title).font(.headline).foregroundStyle(step.needed ? .primary : .secondary)
+                Text(LocalizedStringKey(step.title)).font(.headline).foregroundStyle(step.needed ? .primary : .secondary)
                 switch model.setupStatus[step.kind] ?? .pending {
                 case .running(let text, let fraction):
                     Text(text).font(.callout).foregroundStyle(Color.accentColor)
@@ -86,12 +93,25 @@ private struct SetupStepRow: View {
                 case .failed(let text):
                     Text(text).font(.callout).foregroundStyle(.red)
                 case .pending:
-                    Text(step.needed ? step.detail : "Already done.").font(.callout).foregroundStyle(.secondary)
+                    let detail = step.needed ? step.detail : step.kind == .findD3DMetal
+                        ? "D3DMetal is ready. You can delete the downloaded disk image." : "Already done."
+                    Text(LocalizedStringKey(detail)).font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if step.kind == .findD3DMetal && step.needed && !model.setupRunning {
+                    HStack {
+                        Link("Get from Apple", destination: Catalog.gptkDownloadPage)
+                        Button("Import Toolkit…") {
+                            if let url = Panels.chooseFiles(title: "Choose the Game Porting Toolkit disk image or folder",
+                                                            extensions: ["dmg"], allowFolders: true).first {
+                                model.importD3DMetal(url)
+                            }
+                        }
+                    }
                 }
             }
             Spacer()
-            if step.needed && !model.setupRunning && model.setupStatus[step.kind] == nil {
+            if step.kind != .installRosetta && step.needed && !model.setupRunning {
                 Toggle("", isOn: Binding(
                     get: { !model.setupSkipped.contains(step.kind) },
                     set: { on in if on { model.setupSkipped.remove(step.kind) } else { model.setupSkipped.insert(step.kind) } }))

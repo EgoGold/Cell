@@ -24,6 +24,16 @@ public enum KnownInstallers {
         return name.hasPrefix("epicgameslaunchersetup") || (name.hasPrefix("epicinstaller") && url.pathExtension.lowercased() == "exe")
     }
 
+    /// Epic Games Launcher's MSI runs WiX managed custom actions (telemetry/chainer) that
+    /// deadlock under Wine when native .NET Framework 4.8 is installed; all of them are
+    /// marked ignore-on-failure (`msidbCustomActionTypeContinue`), so disabling `mscoree`
+    /// for the installer process lets `msiexec` finish cleanly.
+    public static func isEpicGamesLauncherMSI(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "msi" else { return false }
+        let name = url.lastPathComponent.lowercased()
+        return name.contains("epicgameslauncher") || name.contains("epicinstaller")
+    }
+
     /// Reads the installer (can take a second for a large one: call it off the main thread).
     public static func prerequisites(for url: URL) -> Set<Prerequisite> {
         guard url.pathExtension.lowercased() == "exe" else { return [] }

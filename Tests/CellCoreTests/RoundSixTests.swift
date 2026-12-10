@@ -83,11 +83,16 @@ final class RoundSixTests: XCTestCase {
                            windowsPath: "C:\\Program Files (x86)\\Tencent\\QQMusic\\QQMusic.exe")
         var analysis = AppAnalysis(architecture: .x86)
         analysis.declaresDPIAwareness = false
-        analysis.chromiumHelpers = ["qmbrowser.exe"]
+        analysis.chromiumHelpers = ["qmbrowser.exe", "MsEdgeWebView2.exe"]
         app.analysis = analysis
         let edits = services.planner.appDefaults(for: app, container: container)
         let flag = try XCTUnwrap(edits.first { $0.key == LaunchPlanner.appCompatLayers && $0.name == "qmbrowser.exe" })
         XCTAssertEqual(flag.value, .string("~ HIGHDPIAWARE"))
+        XCTAssertFalse(edits.contains { $0.key == LaunchPlanner.appCompatLayers && $0.name == "MsEdgeWebView2.exe" })
+        let cleanup = services.planner.registryConfiguration(for: container).last {
+            $0.key == LaunchPlanner.appCompatLayers && $0.name == "msedgewebview2.exe"
+        }
+        XCTAssertEqual(cleanup?.value, .delete)
     }
 
     func testDotNetProblemsAreNotGraphicsCrashes() {

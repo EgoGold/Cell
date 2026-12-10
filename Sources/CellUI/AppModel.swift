@@ -1,12 +1,13 @@
 import SwiftUI
 import AppKit
+import Network
 import CellCore
 
 public enum SidebarItem: Hashable {
     /// Every app and game (the start page).
     case home
     case running
-    /// A Windows translation layer.
+    /// A Windows compatibility layer.
     case container(UUID)
     case virtualMachine(UUID)
     case engines
@@ -22,15 +23,20 @@ public enum SidebarItem: Hashable {
 @Observable
 final class Activity: Identifiable {
     let id = UUID()
-    let title: String
+    var title: String
     var detail = ""
     var progress: Double?
     var finished = false
     var failure: String?
+    /// Destination sidebar page opened when the user clicks this activity item.
+    var destination: SidebarItem?
     /// Set for work the person can stop (installers): ends the program.
     var stop: (() -> Void)?
 
-    init(title: String) { self.title = title }
+    init(title: String, destination: SidebarItem? = nil) {
+        self.title = title
+        self.destination = destination
+    }
 }
 
 enum SetupStatus: Equatable {
@@ -42,7 +48,7 @@ enum SetupStatus: Equatable {
 
 struct ErrorMessage: Identifiable {
     let id = UUID()
-    let title: String
+    var title: String
     let message: String
 }
 
@@ -114,7 +120,7 @@ public final class AppModel {
     // Setup
     var setupSteps: [SetupStep] = []
     var setupStatus: [SetupStep.Kind: SetupStatus] = [:]
-    var setupSkipped: Set<SetupStep.Kind> = []
+    var setupSkipped: Set<SetupStep.Kind> = [.importBottles]
     var setupRunning = false
     var bottles: [ExistingBottle] = []
 
@@ -128,11 +134,42 @@ public final class AppModel {
     /// Bumped whenever check results change, so views showing them refresh.
     var engineCheckRevision = 0
 
+    // Memory analyzer & recorder
+    var latestMemorySample: MemorySample?
+    var liveMemoryHistory: [MemorySample] = []
+    var liveMemoryReport: MemoryLeakReport?
+    var isRecordingMemory = false
+    var memoryRecordingTitle: String?
+    var memoryRecordingStartedAt: Date?
+    var memoryDeepSnapshots: [pid_t: [MemoryDeepSnapshot]] = [:]
+    var savedMemoryRecordings: [MemoryRecordingSummary] = []
+    var recentJetsamEvents: [JetsamRecord] = []
+    var analyzingMemoryPID: pid_t?
+
+    @ObservationIgnored private var memoryViewHolders = 0
+    @ObservationIgnored private var memoryMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var memoryDeepSamplerTask: Task<Void, Never>?
+    @ObservationIgnored private let memoryRecorder = MemorySessionRecorder()
+    @ObservationIgnored private let memoryStore = MemoryRecordingStore()
+    @ObservationIgnored private var autoRecordedAppID: UUID?
+
     // Network
     var firewallStatus: FirewallHelper.Status = .unknown
     var networkReport: NetworkDiagnostics.Report?
     var networkTesting = false
     var networkFixing = false
+    var steamNetworkScanning = false
+    var steamNetworkScanProgress: String?
+    var steamNetworkScanFraction: Double?
+    var steamNetworkSummary: String?
+    var steamHostSnapshots: [UUID: SteamHostMonitor.Snapshot] = [:]
+    @ObservationIgnored private var steamNetworkScanActivities: [Activity] = []
+    @ObservationIgnored private var steamPathMonitor: NWPathMonitor?
+    @ObservationIgnored private var lastObservedNetworkSignature: String?
+    @ObservationIgnored private var steamNetworkChangeTask: Task<Void, Never>?
+    @ObservationIgnored private var steamRealtimeMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var steamWarmMonitorTask: Task<Void, Never>?
+    @ObservationIgnored private var steamSweepMonitorTask: Task<Void, Never>?
 
     init(services: CellServices = .shared) {
         self.services = services
@@ -141,9 +178,12 @@ public final class AppModel {
         DownloadManager.shared.addsConnectionsAutomatically = settings.automaticDownloadConnections
         DownloadManager.shared.reconnectsAutomatically = settings.reconnectDownloads
         DownloadMirrors.enabled = settings.useDownloadMirrors
+        AudioOutputSwitcher.shared.configure(enabled: settings.autoSwitchAudioOutput)
         DownloadManager.shared.setUpdateHandler { [weak self] snapshots in
             Task { @MainActor in self?.downloads = snapshots }
         }
+        startSteamNetworkChangeWatcher()
+        startSteamRealtimeHostWatcher()
     }
 
     // MARK: Loading
@@ -168,6 +208,14 @@ public final class AppModel {
         settings = services.settings
         services.virtualMachines.reload()
         virtualMachines = services.virtualMachines.machines
+        let windowsContainers = containers.filter { $0.platform == .windows }
+        let library = services.library
+        Task { @MainActor [weak self] in
+            for target in windowsContainers {
+                let snap = await SteamHostMonitor.shared.snapshot(for: target, library: library)
+                self?.steamHostSnapshots[target.id] = snap
+            }
+        }
     }
 
     /// Container tab requested by `CELL_UI_PAGE` (consumed by ContainerView).
@@ -375,11 +423,12 @@ public final class AppModel {
 
     func createVirtualMachine(name: String, guest: GuestSystem, installer: URL?, cpuCount: Int, memoryMiB: Int, diskGiB: Int) {
         let services = self.services
-        perform("Creating “\(name)”") { _ in
+        perform("Creating “\(name)”", destination: .home) { activity in
             let machine = try await self.background {
                 try services.virtualMachines.create(name: name, guest: guest, installer: installer, cpuCount: cpuCount,
                                                     memoryMiB: memoryMiB, diskGiB: diskGiB)
             }
+            activity.destination = .virtualMachine(machine.id)
             self.refresh()
             self.selection = .virtualMachine(machine.id)
         }
@@ -387,8 +436,9 @@ public final class AppModel {
 
     func importVirtualMachine(_ url: URL) {
         let services = self.services
-        perform("Importing \(url.lastPathComponent)") { _ in
+        perform("Importing \(url.lastPathComponent)", destination: .home) { activity in
             let machine = try await self.background { try services.virtualMachines.importBundle(url) }
+            activity.destination = .virtualMachine(machine.id)
             self.refresh()
             self.selection = .virtualMachine(machine.id)
         }
@@ -397,7 +447,7 @@ public final class AppModel {
     /// Starts a machine (installing macOS first when needed) and opens its window.
     func start(_ machine: VirtualMachine, openWindow: @escaping (UUID) -> Void) {
         guard !isRunning(machine) else { openWindow(machine.id); return }
-        perform("Starting “\(machine.name)”") { activity in
+        perform("Starting “\(machine.name)”", destination: .virtualMachine(machine.id)) { activity in
             var current = self.virtualMachine(machine.id) ?? machine
             #if arch(arm64)
             if current.guest == .macOS && !current.isInstalled {
@@ -486,8 +536,8 @@ public final class AppModel {
     }
 
     @discardableResult
-    func perform(_ title: String, _ work: @escaping @MainActor (Activity) async throws -> Void) -> Task<Void, Never> {
-        let activity = Activity(title: title)
+    func perform(_ title: String, destination: SidebarItem? = nil, _ work: @escaping @MainActor (Activity) async throws -> Void) -> Task<Void, Never> {
+        let activity = Activity(title: title, destination: destination)
         // Trying something again replaces its earlier failure in the list.
         activities.removeAll { $0.title == title && $0.failure != nil }
         activities.append(activity)
@@ -534,11 +584,17 @@ public final class AppModel {
             || setupRunning || activities.contains { !$0.finished } || vmSessions.values.contains { $0.isRunning }
     }
 
-    /// How many things run right now (apps in translation layers and virtual machines), for the sidebar.
+    /// How many things run right now (apps in compatibility layers and virtual machines), for the sidebar.
     var runningCount: Int {
         let apps = Set(scannedRunning.keys).union(sessions.filter { $0.value.isRunning }.map(\.key)).count
         return apps + vmSessions.values.filter(\.isRunning).count
     }
+
+    @ObservationIgnored private let steamInstallWatcher = SteamInstallWatcher()
+    @ObservationIgnored private var steamInstallCheck: Task<Void, Never>?
+    @ObservationIgnored private var steamInstallCheckPending = false
+    @ObservationIgnored private var libraryScan: Task<Void, Never>?
+    @ObservationIgnored private var libraryScanPending = false
 
     /// Scans for running Windows programs every two seconds; quits Cell when its window is closed and nothing runs.
     func startProcessMonitor() {
@@ -549,28 +605,30 @@ public final class AppModel {
                 await Task.detached(priority: .utility) { for container in containers { WineProcessScanner.endOrphans(of: container) } }.value
             }
             var nextInstallCheck = Date.distantPast
-            var installedSteamGames: [UUID: Set<String>] = [:]
             while !Task.isCancelled {
                 guard let self else { return }
                 let containers = self.containers
                 let apps = self.apps
                 if Date() >= nextInstallCheck {
                     nextInstallCheck = Date().addingTimeInterval(20)
-                    let installed = await Task.detached(priority: .utility) {
-                        containers.filter { $0.platform == .windows && $0.isInitialized }.reduce(into: [UUID: Set<String>]()) {
-                            $0[$1.id] = Set(SteamIntegration.installedGames(in: $1).filter(\.isFullyInstalled).map(\.appID))
-                        }
-                    }.value
-                    let newlyInstalled = installed.contains { id, games in
-                        let known = installedSteamGames[id] ?? Set(apps.lazy.filter { $0.containerID == id }.compactMap(\.steamAppID))
-                        return !games.subtracting(known).isEmpty
-                    }
-                    installedSteamGames = installed
-                    if newlyInstalled { self.rescanQuietly() }
+                    self.checkForSteamInstalls()
                 }
-                let processes = await Task.detached(priority: .utility) { WineProcessScanner.scan(containers: containers) }.value
+                let processes = await Task.detached(priority: .utility) {
+                    autoreleasepool { WineProcessScanner.scan(containers: containers) }
+                }.value
                 let running = WineProcessScanner.runningApps(processes, apps: apps)
+                let previousContainers = Set(self.runningProcesses.map(\.containerID))
+                let activeContainers = Set(processes.map(\.containerID))
                 if processes != self.runningProcesses { self.runningProcesses = processes }
+                let idleContainers = previousContainers.subtracting(activeContainers)
+                if !idleContainers.isEmpty {
+                    let stoppedContainers = containers.filter { idleContainers.contains($0.id) && $0.platform == .windows }
+                    Task.detached(priority: .utility) {
+                        autoreleasepool {
+                            for container in stoppedContainers { WineProcessScanner.endOrphans(of: container) }
+                        }
+                    }
+                }
                 let pending = self.pendingStops.filter { _, targets in
                     targets.contains { pid, startedAt in WineProcessScanner.startTime(of: pid) == startedAt }
                 }
@@ -578,8 +636,20 @@ public final class AppModel {
                 let individual = self.pendingProgramStops.intersection(processes)
                 if individual != self.pendingProgramStops { self.pendingProgramStops = individual }
                 if running != self.scannedRunning {
-                    let stopped = Set(self.scannedRunning.keys).subtracting(running.keys)
+                    let previousIDs = Set(self.scannedRunning.keys)
+                    let stopped = previousIDs.subtracting(running.keys)
+                    let started = Set(running.keys).subtracting(previousIDs)
                     self.scannedRunning = running
+                    if self.settings.autoRecordMemory, !self.isRecordingMemory,
+                       let appID = started.first(where: { id in
+                           self.apps.contains { $0.id == id && $0.kind != .steamClient }
+                       }),
+                       let app = self.app(appID) {
+                        self.startMemoryRecording(title: app.name, autoForAppID: app.id)
+                    }
+                    if let autoID = self.autoRecordedAppID, stopped.contains(autoID) {
+                        self.stopAndSaveMemoryRecording(silent: true)
+                    }
                     // A Steam game was uninstalled or a program finished: refresh the library.
                     if !stopped.isEmpty {
                         let services = self.services
@@ -602,6 +672,10 @@ public final class AppModel {
     /// Shows the text of Windows message boxes (errors) in Cell: a fullscreen game can hide its dialog,
     /// and some engines draw dialogs without text.
     private func showMessageBoxes() {
+        let activeURLs = Set(sessions.values.map(\.logURL))
+        if messageLogOffsets.count > activeURLs.count {
+            messageLogOffsets = messageLogOffsets.filter { activeURLs.contains($0.key) }
+        }
         for session in sessions.values {
             let url = session.logURL
             let offset = messageLogOffsets[url] ?? 0
@@ -624,15 +698,48 @@ public final class AppModel {
     /// The last message box a game showed (its own window has it; Cell no longer opens one of its own).
     @ObservationIgnored var lastGameMessage: (from: String, text: String)?
 
+    private func checkForSteamInstalls() {
+        guard steamInstallCheck == nil else { steamInstallCheckPending = true; return }
+        let containers = self.containers.filter { $0.platform == .windows && $0.isInitialized }
+        steamInstallCheck = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let (directories, installed) = await Task.detached(priority: .utility) {
+                let directories = containers.flatMap { SteamIntegration.manifestDirectories(in: $0) }
+                let installed = containers.reduce(into: [UUID: Set<String>]()) {
+                    $0[$1.id] = Set(SteamIntegration.installedGames(in: $1).filter(\.isFullyInstalled).map(\.appID))
+                }
+                return (directories, installed)
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            self.steamInstallWatcher.watch(directories) { [weak self] in self?.checkForSteamInstalls() }
+            if installed.contains(where: { id, games in
+                let configured = Set(self.apps.lazy.filter { $0.containerID == id && $0.windowsPath != nil }.compactMap(\.steamAppID))
+                return !games.subtracting(configured).isEmpty
+            }) { self.rescanQuietly() }
+            self.steamInstallCheck = nil
+            if self.steamInstallCheckPending {
+                self.steamInstallCheckPending = false
+                self.checkForSteamInstalls()
+            }
+        }
+    }
+
     private func rescanQuietly() {
+        guard libraryScan == nil else { libraryScanPending = true; return }
         let services = self.services
         let containers = self.containers.filter { $0.platform == .windows && $0.isInitialized }
-        Task {
-            let changed = await Task.detached(priority: .utility) {
-                containers.map { (try? services.discoverApps(in: $0))?.isEmpty == false }.contains(true)
+        libraryScan = Task {
+            await Task.detached(priority: .utility) {
+                for container in containers {
+                    if (try? services.discoverApps(in: container))?.isEmpty == false {
+                        await services.launcher.applySettingsWhileRunning(in: container)
+                    }
+                }
             }.value
-            _ = changed
             refresh()
+            libraryScan = nil
+            if libraryScanPending { libraryScanPending = false; rescanQuietly() }
         }
     }
 
@@ -684,7 +791,7 @@ public final class AppModel {
 
     func delete(_ container: Container) {
         let services = self.services
-        perform("Deleting “\(container.name)”") { _ in
+        perform("Deleting “\(container.name)”", destination: .home) { _ in
             try await services.deleteContainer(container)
             if self.selection == .container(container.id) { self.selection = .home }
         }
@@ -692,7 +799,7 @@ public final class AppModel {
 
     func setUp(_ container: Container) {
         let services = self.services
-        perform("Setting up “\(container.name)”") { activity in
+        perform("Setting up “\(container.name)”", destination: .container(container.id)) { activity in
             try await services.launcher.prepareContainer(container) { message in
                 Task { @MainActor in activity.detail = message }
             }
@@ -702,11 +809,28 @@ public final class AppModel {
 
     func rescan(_ container: Container) {
         let services = self.services
-        perform("Looking for apps in “\(container.name)”") { _ in
-            let added = try await self.background {
+        perform("Refreshing…", destination: .container(container.id)) { activity in
+            _ = try await self.background {
                 try services.discoverApps(in: container)
             }
-            self.flash(added.isEmpty ? "No new apps found." : "Added \(added.map(\.name).joined(separator: ", ")).")
+            activity.title = "Refreshed"
+        }
+    }
+
+    func refreshLibrary() {
+        let targets = visibleContainers
+        guard !targets.isEmpty else {
+            refresh()
+            return
+        }
+        let services = self.services
+        perform("Refreshing…", destination: .home) { activity in
+            try await self.background {
+                for container in targets {
+                    _ = try? services.discoverApps(in: container)
+                }
+            }
+            activity.title = "Refreshed"
         }
     }
 
@@ -777,7 +901,7 @@ public final class AppModel {
 
     func addFolder(_ folder: URL, to container: Container) {
         let services = self.services
-        perform("Adding \(folder.lastPathComponent)") { activity in
+        perform("Adding \(folder.lastPathComponent)", destination: .container(container.id)) { activity in
             let status: Launcher.StatusHandler = { message in Task { @MainActor in activity.detail = message } }
             let app = try await self.background { try services.addFolder(folder, to: container, status: status) }
             self.refresh()
@@ -788,7 +912,7 @@ public final class AppModel {
 
     func addProgram(_ url: URL, to container: Container) {
         let services = self.services
-        perform("Adding \(url.deletingPathExtension().lastPathComponent)") { _ in
+        perform("Adding \(url.deletingPathExtension().lastPathComponent)", destination: .container(container.id)) { _ in
             var resolved = url
             if url.pathExtension.lowercased() == "lnk", let link = LnkFile(url: url), let path = link.targetPath,
                let unix = WinePathMapper(prefix: container.prefixURL).unixURL(forWindowsPath: path) {
@@ -809,13 +933,19 @@ public final class AppModel {
         }
         let services = self.services
         let control = RunControl()
-        perform("Installing \(url.lastPathComponent)") { activity in
+        perform("Installing \(url.lastPathComponent)", destination: .container(container.id)) { activity in
             if !self.hasEngine { throw LaunchError.noRuntime(container.name) }
             activity.stop = { control.stop() }
-            let status: Launcher.StatusHandler = { message in Task { @MainActor in activity.detail = message } }
+            let status: Launcher.StatusHandler = { message in
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
+            }
             // What the installer would otherwise download itself (and often fail at) is put in place first.
             let needed = try await self.background { KnownInstallers.prerequisites(for: url) }
             try await services.installPrerequisites(needed, in: container, status: status, control: control)
+            activity.destination = .container(container.id)
             _ = try await services.launcher.runExecutable(url, in: services.library.container(id: container.id) ?? container,
                                                           status: status, control: control)
             activity.stop = nil
@@ -828,10 +958,13 @@ public final class AppModel {
     func installEpicGamesLauncher(in container: Container) {
         let services = self.services
         let control = RunControl()
-        perform("Installing the Epic Games Launcher") { activity in
+        perform("Installing the Epic Games Launcher", destination: .downloads) { activity in
             activity.stop = { control.stop() }
             try await services.installEpicGamesLauncher(in: container, status: { message in
-                Task { @MainActor in activity.detail = message }
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
             }, progress: { fraction, _, _ in
                 Task { @MainActor in activity.progress = fraction }
             }, control: control)
@@ -843,10 +976,13 @@ public final class AppModel {
     func installDotNet(in container: Container, thenStart app: AppEntry? = nil) {
         let services = self.services
         let control = RunControl()
-        perform("Installing .NET Framework 4.8") { activity in
+        perform("Installing .NET Framework 4.8", destination: .downloads) { activity in
             activity.stop = { control.stop() }
             try await services.installDotNetFramework(in: container, status: { message in
-                Task { @MainActor in activity.detail = message }
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
             }, progress: { fraction, _, _ in
                 Task { @MainActor in activity.progress = fraction }
             }, control: control)
@@ -866,9 +1002,13 @@ public final class AppModel {
 
     func installSteam(in container: Container, installer: URL? = nil) {
         let services = self.services
-        perform("Installing Steam") { activity in
+        let initialDestination: SidebarItem = installer == nil ? .downloads : .container(container.id)
+        perform("Installing Steam", destination: initialDestination) { activity in
             _ = try await services.installSteam(in: container, installer: installer, status: { message in
-                Task { @MainActor in activity.detail = message }
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
             }, progress: { fraction, _, _ in
                 Task { @MainActor in activity.progress = fraction }
             })
@@ -878,11 +1018,246 @@ public final class AppModel {
 
     func installVisualCpp(in container: Container) {
         let services = self.services
-        perform("Installing Visual C++ runtimes") { activity in
+        perform("Installing Visual C++ runtimes", destination: .downloads) { activity in
             try await services.installVisualCppRuntimes(in: container) { message in
-                Task { @MainActor in activity.detail = message }
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
+            }
+            self.refresh()
+            self.flash("Visual C++ runtimes are installed in “\(container.name)”.")
+        }
+    }
+
+    func installWebView2(in container: Container) {
+        let services = self.services
+        let control = RunControl()
+        perform("Installing Microsoft Edge WebView2", destination: .downloads) { activity in
+            activity.stop = { control.stop() }
+            try await services.installWebView2(in: container, status: { message in
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .container(container.id)
+                }
+            }, progress: { fraction, _, _ in
+                Task { @MainActor in activity.progress = fraction }
+            }, control: control)
+            activity.stop = nil
+            self.flash("Microsoft Edge WebView2 is installed in “\(container.name)”.")
+        }
+    }
+
+    func steamAutoHostSnapshot(for container: Container) -> (rules: [String: String], scannedAt: Date?) {
+        let state = services.library.state(for: container)
+        let manualHosts = Set(SteamNetworkOptimizer.conflictingManualHosts(in: container.settings.hostRewrites))
+        return (state.steamAutoHostRules.filter { !manualHosts.contains($0.key) }, state.steamAutoHostScannedAt)
+    }
+
+    func removePermanentWatchHost(_ host: String, in container: Container) {
+        let library = services.library
+        let target = self.container(container.id) ?? container
+        SteamNetworkOptimizer.removePermanentWatchHost(host, in: target, library: library)
+        Task { @MainActor [weak self] in
+            self?.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(for: target, library: library)
+        }
+    }
+
+    private func updateSteamNetworkScan(_ message: String, activity: Activity) {
+        guard !activity.finished else { return }
+        activity.detail = message
+        if let counts = message.firstMatch(of: #/\((\d+)\/(\d+)\)/#),
+           let completed = Int(counts.1), let total = Int(counts.2), total > 0 {
+            activity.progress = Double(completed) / Double(total)
+        } else {
+            activity.progress = nil
+        }
+        if !steamNetworkScanActivities.contains(where: { $0 === activity }) {
+            steamNetworkScanActivities.append(activity)
+        }
+        updateVisibleSteamNetworkScan()
+    }
+
+    private func finishSteamNetworkScan(_ activity: Activity) {
+        guard let index = steamNetworkScanActivities.firstIndex(where: { $0 === activity }) else { return }
+        steamNetworkScanActivities.remove(at: index)
+        updateVisibleSteamNetworkScan()
+    }
+
+    private func updateVisibleSteamNetworkScan() {
+        let current = steamNetworkScanActivities.last
+        steamNetworkScanning = current != nil
+        steamNetworkScanProgress = current?.detail
+        steamNetworkScanFraction = current?.progress
+    }
+
+    func fastReconnectSteam(in container: Container) {
+        guard !steamNetworkScanning else { return }
+        let services = self.services
+        steamNetworkScanning = true
+        steamNetworkScanProgress = "Scanning fastest Steam hosts…"
+        steamNetworkScanFraction = nil
+        perform("Reconnecting Steam with fastest IPs", destination: .container(container.id)) { activity in
+            self.updateSteamNetworkScan("Scanning fastest Steam hosts…", activity: activity)
+            defer { self.finishSteamNetworkScan(activity) }
+            let result = try await SteamNetworkOptimizer.fastReconnectSteam(in: container, services: services) { message in
+                DispatchQueue.main.async { self.updateSteamNetworkScan(message, activity: activity) }
+            }
+            let storeMs = result.latenciesMs["store.steampowered.com"]
+            let bestDetail = storeMs.map { "Store \($0) ms" } ?? "\(result.bestRules.count) hosts updated"
+            let skippedNote = result.skippedManualHosts.isEmpty
+                ? ""
+                : " (kept \(result.skippedManualHosts.count) manual rule\(result.skippedManualHosts.count == 1 ? "" : "s"))"
+            let summary = result.bestRules.isEmpty
+                ? "Reconnected Steam\(skippedNote)."
+                : "\(bestDetail) · \(result.bestRules.count) hosts\(skippedNote)"
+            self.steamNetworkSummary = summary
+            self.steamHostSnapshots[container.id] = await SteamHostMonitor.shared.snapshot(for: container, library: services.library)
+            self.flash(summary)
+        }
+    }
+
+    private func startSteamNetworkChangeWatcher() {
+        let monitor = NWPathMonitor()
+        steamPathMonitor = monitor
+        let queue = DispatchQueue(label: "cell.app.steam-network-watcher", qos: .utility)
+        monitor.pathUpdateHandler = { [weak self] path in
+            let ifaceSignature = path.availableInterfaces.map { "\($0.name):\($0.type)" }.joined(separator: ",")
+                + "|\(path.status)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.lastObservedNetworkSignature == nil {
+                    self.lastObservedNetworkSignature = ifaceSignature
+                    return
+                }
+                guard self.lastObservedNetworkSignature != ifaceSignature else { return }
+                self.lastObservedNetworkSignature = ifaceSignature
+                self.steamNetworkChangeTask?.cancel()
+                guard path.status == .satisfied else { return }
+                self.steamNetworkChangeTask = Task(priority: .utility) { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard !Task.isCancelled, let self else { return }
+                    let targets = self.containers.filter {
+                        $0.settings.steamAutoBestHost && self.services.launcher.steamRuns(in: $0)
+                    }
+                    let services = self.services
+                    for target in targets {
+                        guard !Task.isCancelled else { return }
+                        await SteamHostMonitor.shared.handleNetworkChange(for: target, services: services)
+                        self.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(for: target, library: services.library)
+                        self.steamNetworkSummary = "Verified Steam hosts for new network in “\(target.name)”."
+                    }
+                }
             }
         }
+        monitor.start(queue: queue)
+    }
+
+    /// Concurrent live loops while Steam runs:
+    /// - Fast pass (0.4s loop): error telemetry, priority pings (1.5s standard / 6s gentle Store), instant standby switchover
+    /// - Warm pass (2s): proactive standby IP probing even when all active hosts are healthy
+    /// - General sweep (4s): rotating sweep of remaining saved host config and unpinned managed hosts
+    private func startSteamRealtimeHostWatcher() {
+        steamRealtimeMonitorTask?.cancel()
+        steamWarmMonitorTask?.cancel()
+        steamSweepMonitorTask?.cancel()
+
+        steamRealtimeMonitorTask = Task(priority: .utility) { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let targets = self.containers.filter { $0.platform == .windows }
+                let services = self.services
+                for target in targets {
+                    guard !Task.isCancelled else { return }
+                    let tick = await SteamHostMonitor.shared.fastTick(
+                        for: target,
+                        services: services,
+                        allowNetworkProbes: !self.steamNetworkScanning
+                    )
+                    self.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(
+                        for: target,
+                        library: services.library
+                    )
+                    if let summary = tick.summary {
+                        self.steamNetworkSummary = "\(summary) (\(target.name))"
+                    } else if tick.sessionEnded {
+                        self.steamNetworkSummary = nil
+                    }
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
+
+        steamWarmMonitorTask = Task(priority: .utility) { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if !self.steamNetworkScanning {
+                    let targets = self.containers.filter {
+                        $0.platform == .windows && self.services.launcher.steamRuns(in: $0)
+                    }
+                    let services = self.services
+                    for target in targets {
+                        guard !Task.isCancelled, !self.steamNetworkScanning else { break }
+                        await SteamHostMonitor.shared.warmTick(for: target, services: services)
+                        self.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(
+                            for: target,
+                            library: services.library
+                        )
+                    }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+
+        steamSweepMonitorTask = Task(priority: .utility) { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if !self.steamNetworkScanning {
+                    let targets = self.containers.filter {
+                        $0.platform == .windows && self.services.launcher.steamRuns(in: $0)
+                    }
+                    let services = self.services
+                    for target in targets {
+                        guard !Task.isCancelled, !self.steamNetworkScanning else { break }
+                        let tick = await SteamHostMonitor.shared.generalSweepTick(for: target, services: services)
+                        self.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(
+                            for: target,
+                            library: services.library
+                        )
+                        if let summary = tick.summary {
+                            self.steamNetworkSummary = "\(summary) (\(target.name))"
+                        }
+                    }
+                }
+                try? await Task.sleep(for: .seconds(4))
+            }
+        }
+    }
+
+    @discardableResult
+    private func activateRunningSteam(in container: Container) -> Bool {
+        let running = WineProcessScanner.scan(containers: [container])
+        let uiNames: [String] = [SteamWebHelperWrapper.realName, SteamWebHelperWrapper.helperName, "steam.exe"]
+        let candidatePIDs = running.filter { uiNames.contains($0.executableName) }.map(\.pid)
+        guard !candidatePIDs.isEmpty else { return false }
+        let pidSet = Set(candidatePIDs)
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        var targetPID: pid_t?
+        for entry in list {
+            guard let pid = entry[kCGWindowOwnerPID as String] as? pid_t, pidSet.contains(pid),
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 320, rect.height >= 200 else { continue }
+            targetPID = pid
+            break
+        }
+        guard let targetPID, let app = NSRunningApplication(processIdentifier: targetPID), !app.isTerminated else {
+            return false
+        }
+        NSApp.yieldActivation(to: app)
+        return app.activate(options: [.activateAllWindows])
     }
 
     // MARK: Apps
@@ -926,12 +1301,12 @@ public final class AppModel {
     /// The app being renamed (Home's Rename… sheet).
     var renaming: AppEntry?
 
-    /// Hides an app from Home (it stays in its translation layer, so a rescan doesn't bring it back).
+    /// Hides an app from Home (it stays in its compatibility layer, so a rescan doesn't bring it back).
     func removeFromHome(_ app: AppEntry) {
         var updated = app
         updated.isHidden = true
         save(updated)
-        flash("Removed “\(app.name)” from Home. It's still in “\(container(app.containerID)?.name ?? "its translation layer")”.")
+        flash("Removed “\(app.name)” from Home. It's still in “\(container(app.containerID)?.name ?? "its compatibility layer")”.")
     }
 
     func showOnHome(_ app: AppEntry) {
@@ -945,19 +1320,71 @@ public final class AppModel {
         selection = .container(app.containerID)
     }
 
+    private static func compactLaunchStatus(for message: String) -> String {
+        if message.hasPrefix("Scanning fastest Steam hosts") {
+            if let counts = message.firstMatch(of: #/^Scanning fastest Steam hosts \((\d+)\/(\d+)\)/#) {
+                return "Scanning hosts \(counts.1)/\(counts.2)"
+            }
+            return "Scanning hosts…"
+        }
+        if message.hasPrefix("Applied ") {
+            if let count = message.firstMatch(of: #/^Applied (\d+)\b/#) {
+                return "Hosts ready (\(count.1))"
+            }
+            return "Hosts ready"
+        }
+        if message.hasPrefix("Updating ") || message.hasPrefix("Switching ") || message.hasPrefix("Closing Steam") {
+            return "Switching engine…"
+        }
+        if message == "Choosing graphics engine…" || message == "Applying settings…" {
+            return "Starting…"
+        }
+        return message
+    }
+
     func launch(_ app: AppEntry) {
         guard !isRunning(app) else { return }
         launchStatus[app.id] = "Starting…"
         let services = self.services
         let appID = app.id
+        let showsSteamScan = (app.kind == .steamClient || app.kind == .steamGame)
+            && container(app.containerID)?.settings.steamAutoBestHost == true
+        let steamScanActivity = showsSteamScan ? Activity(title: "Scanning Steam hosts", destination: .container(app.containerID)) : nil
         Task { @MainActor in
+            defer {
+                if let steamScanActivity { removeLaunchSteamScan(steamScanActivity) }
+            }
             do {
                 let session = try await services.launcher.launch(appID: appID, status: { message in
-                    Task { @MainActor in self.launchStatus[appID] = message }
+                    DispatchQueue.main.async {
+                        self.launchStatus[appID] = Self.compactLaunchStatus(for: message)
+                        if let steamScanActivity, message.hasPrefix("Scanning fastest Steam hosts") {
+                            if !self.activities.contains(where: { $0 === steamScanActivity }) {
+                                self.activities.append(steamScanActivity)
+                            }
+                            self.updateSteamNetworkScan(message, activity: steamScanActivity)
+                        } else if let steamScanActivity,
+                                  message.hasPrefix("Applied ") || message.hasPrefix("Couldn’t apply Steam host IPs") {
+                            self.steamNetworkSummary = message
+                            self.removeLaunchSteamScan(steamScanActivity)
+                        }
+                    }
                 }, onExit: { outcome, session in
                     Task { @MainActor in self.handleExit(outcome, session: session) }
                 })
                 if session.plan.kind != .steamGame { sessions[appID] = session }
+                if app.kind == .steamClient, let targetContainer = container(app.containerID) {
+                    if session.isHandoff {
+                        _ = activateRunningSteam(in: targetContainer)
+                    } else {
+                        Task { @MainActor in
+                            for _ in 0..<80 {
+                                if self.activateRunningSteam(in: targetContainer) { return }
+                                try? await Task.sleep(for: .milliseconds(300))
+                            }
+                        }
+                    }
+                }
                 launchStatus[appID] = session.plan.kind == .steamGame ? "Started through Steam" : nil
                 if session.plan.kind == .steamGame {
                     Task { @MainActor in
@@ -971,6 +1398,11 @@ public final class AppModel {
                 show("Couldn't start \(app.name)", error)
             }
         }
+    }
+
+    private func removeLaunchSteamScan(_ activity: Activity) {
+        finishSteamNetworkScan(activity)
+        activities.removeAll { $0 === activity }
     }
 
     private func handleExit(_ outcome: LaunchOutcome, session: RunningSession?) {
@@ -987,6 +1419,14 @@ public final class AppModel {
                 let advice = outcome.findings.first.map { "\n\n\($0.title)" + ($0.advice.map { ": \($0)" } ?? "") } ?? ""
                 errorMessage = ErrorMessage(title: "The app quit right after starting",
                                             message: "Cell tried every suitable graphics engine.\(advice)")
+            }
+        }
+        if session?.plan.kind == .steamClient, let app = app(outcome.appID),
+           let target = container(app.containerID), !services.launcher.steamRuns(in: target) {
+            let library = services.library
+            Task { @MainActor [weak self] in
+                await SteamHostMonitor.shared.endSession(for: target.id, containerDirectory: target.directory)
+                self?.steamHostSnapshots[target.id] = await SteamHostMonitor.shared.snapshot(for: target, library: library)
             }
         }
         refresh()
@@ -1016,6 +1456,7 @@ public final class AppModel {
             for session in sessions.values where session.process.processIdentifier == process.pid {
                 session.recordStopRequest()
             }
+            kill(process.pid, SIGCONT)
             if NSRunningApplication(processIdentifier: process.pid)?.terminate() != true {
                 kill(process.pid, SIGTERM)
             }
@@ -1050,6 +1491,7 @@ public final class AppModel {
         for pid in targets {
             // Wine's macOS app forwards a standard quit request to Windows. Programs without a
             // registered macOS application can still be asked to exit with SIGTERM.
+            kill(pid, SIGCONT)
             if NSRunningApplication(processIdentifier: pid)?.terminate() != true { kill(pid, SIGTERM) }
         }
     }
@@ -1071,7 +1513,7 @@ public final class AppModel {
             session.recordStopRequest()
         }
         let services = self.services
-        perform("Quitting Steam") { _ in
+        perform("Quitting Steam", destination: .container(container.id)) { _ in
             await services.launcher.requestSteamQuit(in: container)
         }
     }
@@ -1096,7 +1538,7 @@ public final class AppModel {
     /// Ends every Windows program in a container.
     func stopAll(in container: Container) {
         let services = self.services
-        perform("Stopping everything in “\(container.name)”") { _ in
+        perform("Stopping everything in “\(container.name)”", destination: .container(container.id)) { _ in
             await services.launcher.stopAll(in: container)
         }
     }
@@ -1108,10 +1550,10 @@ public final class AppModel {
     func uninstall(_ app: AppEntry) {
         let services = self.services
         let isSteamGame = app.kind == .steamGame
-        perform("Uninstalling \(app.name)") { activity in
+        perform("Uninstalling \(app.name)", destination: .container(app.containerID)) { activity in
             try await services.uninstall(app)
             self.libraryPath = NavigationPath()
-            self.flash(isSteamGame ? "Uninstalled \(app.name). Its folder is in the Trash." : "Uninstalled \(app.name).")
+            self.flash(isSteamGame ? "Moved \(app.name) to the Trash." : "Removed \(app.name).")
         }
     }
 
@@ -1131,7 +1573,7 @@ public final class AppModel {
 
     func reanalyze(_ app: AppEntry) {
         let services = self.services
-        perform("Checking \(app.name)") { _ in
+        perform("Checking \(app.name)", destination: .container(app.containerID)) { _ in
             _ = try await self.background { try services.refreshAnalysis(for: app) }
             ImageCache.shared.invalidate(app.iconURL)
         }
@@ -1172,8 +1614,13 @@ public final class AppModel {
 
     func install(_ entry: CatalogEntry) {
         let services = self.services
-        perform("Installing \(entry.name) \(entry.version)") { activity in
-            let status: @Sendable (String) -> Void = { message in Task { @MainActor in activity.detail = message } }
+        perform("Installing \(entry.name) \(entry.version)", destination: .downloads) { activity in
+            let status: @Sendable (String) -> Void = { message in
+                Task { @MainActor in
+                    activity.detail = message
+                    activity.destination = message.localizedCaseInsensitiveContains("download") ? .downloads : .engines
+                }
+            }
             let progress: Downloader.Progress = { fraction, _, _ in Task { @MainActor in activity.progress = fraction } }
             if entry.kind == .wine {
                 _ = try await services.runtimes.install(entry, progress: progress, status: status)
@@ -1187,7 +1634,7 @@ public final class AppModel {
 
     func importRuntime(_ url: URL) {
         let services = self.services
-        perform("Importing engine from \(url.lastPathComponent)") { _ in
+        perform("Importing engine from \(url.lastPathComponent)", destination: .engines) { _ in
             _ = try await self.background { try services.importRuntimeWithComponents(from: url) }
             self.reloadSetup()
             self.checkEngines()
@@ -1196,15 +1643,17 @@ public final class AppModel {
 
     func importD3DMetal(_ url: URL) {
         let services = self.services
-        perform("Importing D3DMetal") { _ in
-            _ = try await self.background { try services.components.importD3DMetal(from: url) }
+        perform("Importing D3DMetal", destination: .engines) { _ in
+            let component = try await self.background { try services.components.importD3DMetal(from: url) }
+            self.setupStatus[.findD3DMetal] = .done("Imported D3DMetal \(component.version).")
+            self.reloadSetup()
             self.checkEngines()
         }
     }
 
     func importDXMT(_ url: URL) {
         let services = self.services
-        perform("Importing DXMT") { _ in
+        perform("Importing DXMT", destination: .engines) { _ in
             _ = try await self.background { try services.components.importDXMT(from: url) }
             self.checkEngines()
         }
@@ -1212,7 +1661,7 @@ public final class AppModel {
 
     func importDXVK(_ url: URL) {
         let services = self.services
-        perform("Importing DXVK") { _ in _ = try await self.background { try services.components.importDXVK(from: url) } }
+        perform("Importing DXVK", destination: .engines) { _ in _ = try await self.background { try services.components.importDXVK(from: url) } }
     }
 
     func remove(_ runtime: WineRuntime) {
@@ -1235,9 +1684,10 @@ public final class AppModel {
 
     // MARK: Plugins
 
-    /// Adds a plugin: for every translation layer (as its plugin.json says), or only for `container`.
+    /// Adds a plugin: for every compatibility layer (as its plugin.json says), or only for `container`.
     func importPlugin(_ url: URL, onlyIn container: Container? = nil) {
-        perform("Importing plugin") { _ in
+        let destination: SidebarItem = container.map { .container($0.id) } ?? .plugins
+        perform("Importing plugin", destination: destination) { _ in
             guard let plugin = try await self.installPlugin(url, onlyIn: container) else { return }
             if container == nil { self.selection = .plugins }
             self.flash("Installed \(plugin.manifest.name) \(plugin.manifest.version).")
@@ -1268,7 +1718,7 @@ public final class AppModel {
     func checkPluginUpdates(only plugin: InstalledPlugin? = nil) {
         let candidates = (plugin.map { [$0] } ?? plugins).filter { $0.manifest.updateURL != nil }
         guard !candidates.isEmpty else { refresh(); flash("Plugins reloaded."); return }
-        perform("Checking plugin updates") { _ in
+        perform("Checking plugin updates", destination: .plugins) { _ in
             var installed = 0
             var failures: [String] = []
             for candidate in candidates {
@@ -1291,7 +1741,7 @@ public final class AppModel {
         if url.pathExtension.lowercased() != "cell" { url.appendPathExtension("cell") }
         let destination = url
         let manager = services.plugins
-        perform("Exporting \(plugin.manifest.name)") { _ in
+        perform("Exporting \(plugin.manifest.name)", destination: .plugins) { _ in
             try await Task.detached(priority: .utility) { try manager.exportPlugin(plugin, to: destination) }.value
             self.flash("Exported \(destination.lastPathComponent).")
         }
@@ -1315,7 +1765,7 @@ public final class AppModel {
     }
 
     func runPluginAction(_ action: PluginAction, plugin: InstalledPlugin, in container: Container) {
-        perform(action.title) { _ in
+        perform(action.title, destination: .container(container.id)) { _ in
             let result = try await self.services.launcher.runPluginAction(action, for: plugin, in: container)
             let output = result.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
             guard result.succeeded else { throw PluginError.invalid(output.isEmpty ? "program exited with status \(result.status)" : String(output.suffix(3000))) }
@@ -1349,7 +1799,7 @@ public final class AppModel {
         catch { show("Couldn't change the plugin", error) }
     }
 
-    /// Every translation layer (nil) or only some.
+    /// Every compatibility layer (nil) or only some.
     func setPluginScope(_ plugin: InstalledPlugin, containers: Set<UUID>?) {
         do { try services.plugins.setScope(containers, for: plugin); pluginState = services.plugins.state }
         catch { show("Couldn't change the plugin", error) }
@@ -1407,7 +1857,7 @@ public final class AppModel {
 
     /// Adds every Wine engine (and graphics flavor) not yet allowed. macOS asks for the password once.
     func allowIncomingConnections() {
-        perform("Allowing incoming connections for Wine") { _ in
+        perform("Allowing incoming connections for Wine", destination: .network) { _ in
             try await self.allowWineThroughFirewall()
         }
     }
@@ -1458,7 +1908,7 @@ public final class AppModel {
     func fixNetwork() {
         guard !networkFixing else { return }
         networkFixing = true
-        perform("Fixing the network for games") { activity in
+        perform("Fixing the network for games", destination: .network) { activity in
             defer { self.networkFixing = false }
             if self.firewallStatus.state == .on || self.firewallStatus.state == .unknown {
                 activity.detail = "Allowing Wine through the firewall…"
@@ -1489,10 +1939,30 @@ public final class AppModel {
 
     var setupNeeded: Bool { setupSteps.contains(where: \.needed) }
 
-    /// Runs every needed step in order. No choices: steps the user unticked are skipped.
+    func installRosetta() {
+        guard SetupAssistant.needsRosetta() else { reloadSetup(); return }
+        guard let command = Bundle.main.url(forResource: "Install-Rosetta", withExtension: "command"),
+              let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else {
+            setupStatus[.installRosetta] = .failed("Open Terminal and run softwareupdate --install-rosetta.")
+            return
+        }
+        setupStatus[.installRosetta] = .pending
+        NSWorkspace.shared.open([command], withApplicationAt: terminal, configuration: .init()) { _, error in
+            if let error {
+                let message = error.localizedDescription
+                Task { @MainActor in self.setupStatus[.installRosetta] = .failed(message) }
+            }
+        }
+    }
+
+    /// Runs the selected setup steps in order.
     func runSetup() {
         guard !setupRunning else { return }
         reloadSetup()
+        if setupSteps.contains(where: { $0.kind == .installRosetta && $0.needed }) {
+            installRosetta()
+            return
+        }
         setupRunning = true
         setupStatus = [:]
         let services = self.services
@@ -1517,21 +1987,23 @@ public final class AppModel {
                 refresh()
             }
             setupRunning = false
-            updateSettings { $0.setupCompleted = true }
-            checkEngines()
             let statuses = setupStatus
             reloadSetup()
             setupStatus = statuses
-            flash("Cell is set up.")
+            let remaining = setupSteps.filter { $0.needed && !setupSkipped.contains($0.kind) }
+            updateSettings { $0.setupCompleted = remaining.isEmpty }
+            checkEngines()
+            flash(remaining.isEmpty ? "Cell is set up." : "Setup can continue when the remaining items are ready.")
         }
     }
 
     func importBottle(_ bottle: ExistingBottle, thenOpen file: URL? = nil) {
         let services = self.services
-        perform("Importing “\(bottle.name)”") { activity in
+        perform("Importing “\(bottle.name)”", destination: .home) { activity in
             let container = try await self.background {
                 try services.importBottle(bottle) { message in Task { @MainActor in activity.detail = message } }
             }
+            activity.destination = .container(container.id)
             self.refresh()
             self.reloadSetup()
             // Open the program the user picked, now living in the imported container.
@@ -1582,8 +2054,196 @@ public final class AppModel {
         DownloadManager.shared.addsConnectionsAutomatically = settings.automaticDownloadConnections
         DownloadManager.shared.reconnectsAutomatically = settings.reconnectDownloads
             DownloadMirrors.enabled = settings.useDownloadMirrors
+            AudioOutputSwitcher.shared.configure(enabled: settings.autoSwitchAudioOutput)
         } catch {
             show("Couldn't save preferences", error)
+        }
+    }
+
+    // MARK: Memory Analyzer & Recorder
+
+    func beginMemoryMonitoring() {
+        memoryViewHolders += 1
+        if savedMemoryRecordings.isEmpty { refreshSavedMemoryRecordings() }
+        if recentJetsamEvents.isEmpty { refreshJetsamEvents() }
+        ensureMemoryMonitorRunning()
+    }
+
+    func endMemoryMonitoring() {
+        memoryViewHolders = max(0, memoryViewHolders - 1)
+        if memoryViewHolders == 0 && !isRecordingMemory {
+            memoryMonitorTask?.cancel()
+            memoryMonitorTask = nil
+        }
+    }
+
+    private func ensureMemoryMonitorRunning() {
+        guard memoryMonitorTask == nil else { return }
+        memoryMonitorTask = Task { @MainActor [weak self] in
+            var nextDeepCapture = Date.distantPast
+            while !Task.isCancelled {
+                guard let self else { return }
+                guard self.memoryViewHolders > 0 || self.isRecordingMemory else {
+                    self.memoryMonitorTask = nil
+                    return
+                }
+                let containers = self.containers
+                let apps = self.apps
+                let sample = await Task.detached(priority: .utility) {
+                    autoreleasepool { MemorySampler.captureSample(containers: containers, apps: apps) }
+                }.value
+                guard !Task.isCancelled else { return }
+                self.latestMemorySample = sample
+                self.liveMemoryHistory.append(sample)
+                if self.liveMemoryHistory.count > 300 {
+                    self.liveMemoryHistory.removeFirst(self.liveMemoryHistory.count - 300)
+                }
+                let livePIDs = Set(sample.processes.map(\.pid))
+                if self.memoryDeepSnapshots.count > 16 {
+                    self.memoryDeepSnapshots = self.memoryDeepSnapshots.filter { livePIDs.contains($0.key) }
+                }
+                let deep = Array(self.memoryDeepSnapshots.values.joined())
+                self.liveMemoryReport = MemoryLeakReport.analyze(samples: self.liveMemoryHistory, deepSnapshots: deep)
+                if self.isRecordingMemory {
+                    self.memoryRecorder.append(sample)
+                    if Date() >= nextDeepCapture,
+                       let target = sample.processes.first(where: { $0.role == .game }) ?? sample.processes.first,
+                       self.analyzingMemoryPID == nil {
+                        nextDeepCapture = Date().addingTimeInterval(60)
+                        self.captureDeepMemorySnapshot(pid: target.pid, name: target.name, silent: true)
+                    }
+                } else {
+                    nextDeepCapture = Date().addingTimeInterval(10)
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
+    }
+
+    func startMemoryRecording(title: String? = nil, autoForAppID: UUID? = nil) {
+        guard !isRecordingMemory else { return }
+        let resolvedTitle = title ?? activeRecordingDefaultTitle()
+        let now = Date()
+        memoryRecorder.start(title: resolvedTitle, at: now)
+        if let latest = latestMemorySample {
+            memoryRecorder.append(latest)
+        }
+        isRecordingMemory = true
+        memoryRecordingTitle = resolvedTitle
+        memoryRecordingStartedAt = now
+        autoRecordedAppID = autoForAppID
+        ensureMemoryMonitorRunning()
+    }
+
+    private func activeRecordingDefaultTitle() -> String {
+        if let runningGame = apps.first(where: { $0.kind != .steamClient && isRunning($0) }) {
+            return runningGame.name
+        }
+        if let top = latestMemorySample?.processes.first(where: { $0.role != .cell }) {
+            return top.name
+        }
+        return "Cell Session"
+    }
+
+    func stopAndSaveMemoryRecording(silent: Bool = false) {
+        guard isRecordingMemory, let recording = memoryRecorder.stop() else { return }
+        isRecordingMemory = false
+        memoryRecordingTitle = nil
+        memoryRecordingStartedAt = nil
+        autoRecordedAppID = nil
+        if memoryViewHolders == 0 {
+            memoryMonitorTask?.cancel()
+            memoryMonitorTask = nil
+        }
+        let store = self.memoryStore
+        Task { @MainActor [weak self] in
+            do {
+                _ = try await Task.detached(priority: .utility) { try store.save(recording) }.value
+                self?.refreshSavedMemoryRecordings()
+                if !silent {
+                    self?.flash("Saved memory recording “\(recording.title)” (\(recording.samples.count) samples).")
+                }
+            } catch {
+                if !silent { self?.show("Couldn't save memory recording", error) }
+            }
+        }
+    }
+
+    func captureDeepMemorySnapshot(pid: pid_t, name: String, silent: Bool = false) {
+        guard pid > 0, memoryDeepSamplerTask == nil else { return }
+        analyzingMemoryPID = pid
+        memoryDeepSamplerTask = Task { @MainActor [weak self] in
+            defer {
+                self?.analyzingMemoryPID = nil
+                self?.memoryDeepSamplerTask = nil
+            }
+            let deep = await Task.detached(priority: .utility) {
+                autoreleasepool { MemoryDeepSnapshot.capture(pid: pid, processName: name) }
+            }.value
+            guard let self else { return }
+            guard let deep else {
+                if !silent {
+                    self.show("Couldn't analyze process memory", CocoaError(.fileReadNoPermission))
+                }
+                return
+            }
+            var list = self.memoryDeepSnapshots[pid] ?? []
+            list.append(deep)
+            if list.count > 6 { list.removeFirst(list.count - 6) }
+            self.memoryDeepSnapshots[pid] = list
+            if self.isRecordingMemory {
+                self.memoryRecorder.appendDeep(deep)
+            }
+            self.liveMemoryReport = MemoryLeakReport.analyze(
+                samples: self.liveMemoryHistory,
+                deepSnapshots: Array(self.memoryDeepSnapshots.values.joined())
+            )
+            if !silent {
+                self.flash("Captured VM region breakdown for \(name) (\(deep.totalRegions) regions).")
+            }
+        }
+    }
+
+    func refreshSavedMemoryRecordings() {
+        let store = self.memoryStore
+        Task { @MainActor [weak self] in
+            let items = await Task.detached(priority: .utility) { store.list() }.value
+            self?.savedMemoryRecordings = items
+        }
+    }
+
+    func loadMemoryRecording(id: UUID) -> MemoryRecording? {
+        memoryStore.load(id: id)
+    }
+
+    func deleteMemoryRecording(id: UUID) {
+        do {
+            try memoryStore.delete(id: id)
+            savedMemoryRecordings.removeAll { $0.id == id }
+        } catch {
+            show("Couldn't delete memory recording", error)
+        }
+    }
+
+    func exportMemoryRecording(id: UUID) {
+        let store = self.memoryStore
+        Task { @MainActor [weak self] in
+            do {
+                let url = try await Task.detached(priority: .utility) { try store.exportMarkdown(id: id) }.value
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                self?.flash("Exported memory analysis report.")
+            } catch {
+                self?.show("Couldn't export memory report", error)
+            }
+        }
+    }
+
+    func refreshJetsamEvents() {
+        Task { @MainActor [weak self] in
+            let events = await Task.detached(priority: .utility) {
+                autoreleasepool { JetsamRecord.recentJetsamEvents(limit: 10) }
+            }.value
+            self?.recentJetsamEvents = events
         }
     }
 }

@@ -164,12 +164,22 @@ public enum SteamClientUpdater {
 
     // MARK: Faster Steam downloads
 
-    /// Settings Steam reads from `steam_dev.cfg`: without HTTP/2, Steam opens several connections per
-    /// download server instead of squeezing everything through one (much faster under Wine and through
-    /// proxies), and it adds servers whenever that improves the speed at all.
+    /// Settings Steam reads from `steam_dev.cfg`:
+    /// - Disable HTTP/2 so Steam opens multiple connections per CDN instead of multiplexing on one.
+    /// - Disable IPv6 dual-stack probing so Wine/macOS does not stall 14–80s before falling back to IPv4.
+    /// - Require a 15% speedup before spawning extra sockets and cap sockets per host at 8 so slow
+    ///   secondary CDNs don't get dragged into tail chunks or trigger CDN connection rate-limiting.
+    /// - Lower request stall timeout from 60s to 15s to recover hung 90%+ tail chunks 4x faster.
+    /// - Request up to 20 content sources and refresh frequently to avoid `No Download Source` aborts.
     static let developerSettings: [(key: String, value: String)] = [
         ("@nClientDownloadEnableHTTP2PlatformWindows", "0"),
-        ("@fDownloadRateImprovementToAddAnotherConnection", "1.0"),
+        ("@bDisableDualStackDownloads", "1"),
+        ("@nClientEnableIPv6ForHTTPPlatformWindows", "0"),
+        ("@fDownloadRateImprovementToAddAnotherConnection", "1.15"),
+        ("@cCSClientMaxNumSocketsPerHost", "8"),
+        ("@csecCSRequestProcessorTimeOut", "15"),
+        ("@cMaxContentServersToRequest", "20"),
+        ("@bRefreshDownloadSourcesFrequently", "1"),
     ]
 
     /// Writes Cell's download settings into `steam_dev.cfg`, keeping any other lines.

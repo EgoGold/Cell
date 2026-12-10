@@ -186,10 +186,11 @@ private struct AppDetailContent: View {
                 }
             }
             .frame(maxWidth: 420)
-            if model.runtimes.count > 1 {
+            let availableRuntimes = model.runtimes.filter { $0.isAvailable(in: app.containerID) }
+            if availableRuntimes.count > 1 {
                 Picker("Wine engine", selection: binding(\.settings.runtimeOverride)) {
                     Text("Automatic (recommended)").tag(String?.none)
-                    ForEach(model.runtimes) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
+                    ForEach(availableRuntimes) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
                 }
                 .frame(maxWidth: 420)
             }
@@ -250,7 +251,13 @@ private struct AppDetailContent: View {
                 ForEach(ScrollMode.allCases) { mode in Text(mode.displayName).tag(Optional(mode)) }
             }
             optionalBoolPicker("High resolution (Retina)", keyPath: \.settings.highResolution)
-            DisplayChoicePicker(title: "Display", selection: binding(\.settings.displayID), automatic: "Same as the translation layer")
+            Picker("VSync", selection: binding(\.settings.verticalSync)) {
+                Text(app.isGame ? "Game setting" : "Container default").tag(Bool?.none)
+                Text("On").tag(Optional(true))
+                Text("Off").tag(Optional(false))
+            }
+            .help("Restart the app to apply. Steam’s software interface is composited by macOS.")
+            DisplayChoicePicker(title: "Display", selection: binding(\.settings.displayID), automatic: "Same as the compatibility layer")
                 .help("Experimental: the game's resolution follows this display, and Unity games start on it.")
             optionalBoolPicker("Full display resolution", keyPath: \.settings.nativeResolution)
                 .help("Sharp, pixel-for-pixel picture: the game's resolution is set to the display's, and games that don't say they handle high DPI (most Unreal games) are marked DPI-aware so Wine doesn't draw them at half size and stretch them.")
@@ -258,6 +265,8 @@ private struct AppDetailContent: View {
             if app.isGame {
                 optionalBoolPicker("Start fullscreen", keyPath: \.settings.startFullscreen)
                     .help("Applies when the game opens again. Off uses the game's saved display mode.")
+                Toggle("Pause when in background", isOn: binding(\.settings.pauseInBackground))
+                    .help("Pauses this game's process when you switch away and resumes it on return. Enable for offline play. Takes effect the next time the game opens.")
             }
             Picker("Mouse capture (DirectInput)", selection: binding(\.settings.mouseWarp)) {
                 Text("Container default").tag(MouseWarpMode?.none)

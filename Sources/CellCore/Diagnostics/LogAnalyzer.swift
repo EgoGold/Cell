@@ -35,7 +35,7 @@ public enum LogAnalyzer {
                        severity: "error", title: "Wine could not open a window", advice: "Reinstall or switch the container's Wine engine."),
         DiagnosticRule(id: "wine.rosetta", log: "wine", pattern: #"Bad CPU type in executable|Rosetta"#,
                        severity: "error", title: "Rosetta 2 is needed",
-                       advice: "Install Rosetta: softwareupdate --install-rosetta --agree-to-license"),
+                       advice: "Use Install Rosetta in Cell’s Setup page and follow the macOS instructions."),
         DiagnosticRule(id: LogAnalyzer.dotNetGap, log: "wine",
                        pattern: #"(?:Unhandled Exception|FATAL UNHANDLED EXCEPTION)[\s\S]{0,400}?(?:MissingMethodException|MissingMemberException|MissingFieldException|TypeLoadException|NotImplementedException|EntryPointNotFoundException)"#,
                        severity: "error", title: "This .NET program needs Microsoft's .NET Framework",

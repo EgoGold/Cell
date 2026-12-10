@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.train-sim-world-4",
+  "name": "Train Sim World 4",
+  "version": "1.2.0",
+  "author": "Cell",
+  "summary": "Skips the startup splash and disables Unreal's separate RHI thread to avoid startup hangs under Wine, with point resolution and cursor capture fixes.",
+  "useWhen": "Train Sim World 4 stays on its startup splash or has misaligned mouse input.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "2362300" },
+      { "executable": "TrainSimWorld.exe" }
+    ]
+  },
+  "fixes": {
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"],
+      "retryOnUpdate": true
+    },
+    "arguments": {
+      "append": ["-nosplash", "-dx11", "-norhithread"]
+    },
+    "dllOverrides": {
+      "nvapi64": "",
+      "nvapi": ""
+    },
+    "steam": {
+      "keepRunningClient": true
+    },
+    "environment": {
+      "set": {
+        "ROSETTA_ADVERTISE_AVX": "1"
+      }
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "startFullscreen": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true,
+      "windowsVersion": "win10"
+    }
+  }
+}

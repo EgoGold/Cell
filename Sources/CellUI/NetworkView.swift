@@ -15,6 +15,32 @@ struct NetworkView: View {
                 SectionCard("Steam networking", systemImage: "gamecontroller") {
                     Text("Many games use Steam's relay network, which works without open ports once Steam is fully running. Start games from Cell so Steam is ready first.")
                         .foregroundStyle(.secondary)
+                    if let target = model.containers.first(where: { $0.isDefault && $0.platform == .windows })
+                        ?? model.containers.first(where: { $0.platform == .windows }) {
+                        Toggle("Scan Steam hosts before launching", isOn: Binding(
+                            get: { target.settings.steamScanBeforeLaunch },
+                            set: { enabled in
+                                var updated = model.container(target.id) ?? target
+                                updated.settings.steamScanBeforeLaunch = enabled
+                                model.save(updated)
+                            }))
+                            .disabled(!target.settings.steamAutoBestHost)
+                            .help("First launch scans all hosts into saved config; later launches reuse saved IPs immediately while the live monitor keeps standby IPs ready.")
+                        Toggle("Auto-switch unavailable hosts while Steam runs", isOn: Binding(
+                            get: { target.settings.steamRealtimeAutoSwitch },
+                            set: { enabled in
+                                var updated = model.container(target.id) ?? target
+                                updated.settings.steamRealtimeAutoSwitch = enabled
+                                model.save(updated)
+                            }))
+                            .disabled(!target.settings.steamAutoBestHost)
+                            .help("Monitors active Steam host IPs while Steam is running and switches any host automatically if it becomes unreachable.")
+                        Button(model.steamNetworkScanning ? "Scanning & Reconnecting Steam…" : "Scan Best Steam IPs & Fast Reconnect") {
+                            model.fastReconnectSteam(in: target)
+                        }
+                        .disabled(model.steamNetworkScanning || !target.settings.steamAutoBestHost)
+                        SteamNetworkScanDetails(model: model, container: target)
+                    }
                 }
             }
             .padding(24)
@@ -170,6 +196,77 @@ struct NetworkView: View {
                 Text("While a game runs, Cell can ask your router (NAT-PMP, PCP or UPnP) to forward the game's ports. This helps with a strict NAT. Plugins declare which ports a game needs.")
                     .foregroundStyle(.secondary)
                 Button("Turn On for All Containers") { model.enablePortMapping() }
+            }
+        }
+    }
+}
+
+struct SteamNetworkScanDetails: View {
+    let model: AppModel
+    let container: Container
+
+    var body: some View {
+        if model.steamNetworkScanning {
+            let message = model.steamNetworkScanProgress ?? "Scanning fastest Steam hosts…"
+            if let fraction = model.steamNetworkScanFraction {
+                ProgressView(value: fraction) { Text(message) }
+            } else {
+                ProgressView { Text(message) }
+            }
+        }
+        if let summary = model.steamNetworkSummary {
+            Text(summary).font(.caption).foregroundStyle(.secondary)
+        }
+        if container.settings.steamAutoBestHost {
+            let (rules, scannedAt) = model.steamAutoHostSnapshot(for: container)
+            let monitorSnapshot = model.steamHostSnapshots[container.id]
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(rules.count) auto-scanned Steam host\(rules.count == 1 ? "" : "s")")
+                if let scannedAt {
+                    Text("Last scanned \(scannedAt, format: .relative(presentation: .named))")
+                } else {
+                    Text("No scans yet")
+                }
+                if monitorSnapshot?.communityUnsupported == true {
+                    Text("Steam Community is unreachable in your current network and paused from automatic monitoring. Run a manual scan to test again.")
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            DisclosureGroup("Active Steam host IPs (\(rules.count))") {
+                ForEach(rules.sorted { $0.key < $1.key }, id: \.key) { host, ip in
+                    let standbyCount = monitorSnapshot?.standbyCounts[host] ?? 0
+                    let valueText = standbyCount > 0 ? "\(ip) · \(standbyCount) standby" : ip
+                    LabeledContent(host) { Text(valueText) }
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+            }
+            if let monitorSnapshot, !monitorSnapshot.permanentHosts.isEmpty {
+                DisclosureGroup("Always monitor while running (\(monitorSnapshot.permanentHosts.count))") {
+                    Text("Hosts triggered 2 or more times within 2 hours in a single continuous Steam session are added here automatically so Cell checks them more often and fails over faster while Steam runs. Monitoring more hosts may use slightly more background network activity and power.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ForEach(monitorSnapshot.permanentHosts, id: \.self) { host in
+                        HStack {
+                            Text(host)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                            Spacer()
+                            Button(role: .destructive) {
+                                model.removePermanentWatchHost(host, in: container)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Stop always monitoring this host")
+                        }
+                    }
+                }
             }
         }
     }

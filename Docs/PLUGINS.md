@@ -54,10 +54,10 @@ games). Cell's built-in compatibility database is made of the same plugins you c
 "scope": { "containers": "all", "platforms": ["windows"] }
 ```
 
-- `containers`: `"all"` (default) — every translation layer; `"chosen"` — off until the user turns it on in a
+- `containers`: `"all"` (default) — every compatibility layer; `"chosen"` — off until the user turns it on in a
   layer (its Plugins tab). Added from a layer's Plugins tab, a plugin applies to that layer only.
 - `platforms`: kinds of layers it can apply to (`windows`, `linux`). Missing: any.
-- Users can always change this: the Plugins page has "Every translation layer / Only the layers I choose"
+- Users can always change this: the Plugins page has "Every compatibility layer / Only the layers I choose"
   with a switch per layer, and each layer's Plugins tab switches plugins off there only.
 - Plugin folders end in `.cell` (`.cellplug`, `.cellplugin` and `.chamberplugin` from earlier versions still load, and installed ones are renamed).
 
@@ -194,6 +194,21 @@ To put a button in the control panel, declare an action. A Wine action runs a bu
 ```
 
 For keyboard remapping, add `"keyMappings": {"Left": "A", "Right": "D"}` under `fixes.wine` or under an option's Wine fixes. Maps apply to the matching Windows program at launch. They accept letters, digits, direction keys, F1–F12, Enter, Tab, Space, Backspace and Escape.
+
+### Memory watch
+
+For games whose memory keeps growing, set these variables under `fixes.environment` (the built-in
+**Memory Leak Guard** plugin does this for Forza Horizon 4 and 5):
+
+| Variable | Meaning |
+|---|---|
+| `CELL_MEMORY_WATCH` | `1` watches the game (not Steam or its helpers) |
+| `CELL_MEMORY_WATCH_INTERVAL` | Minutes between checks, `0.25`–`60` (default `2`) |
+| `CELL_MEMORY_WARN_GB` | Warns past this many GB, then for every further eighth of the Mac's memory; `auto` (¾ of the Mac's memory) or `off` |
+| `CELL_MEMORY_NOTIFY` | `0` only logs; otherwise a Mac notification is shown too |
+
+Warnings are logged as `Cell memory: footprint … passed the … limit` for a diagnostic. Cell can't free memory the
+game still holds, and under Rosetta asking the allocator to return freed pages has no effect, so a restart is the fix.
 
 ## Sharing
 

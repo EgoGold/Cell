@@ -8,7 +8,7 @@ struct EnginesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
                 Text("Engine").font(.largeTitle.weight(.bold))
-                Text("Wine runs Windows programs. Graphics engines translate Direct3D to Metal. Cell combines them per game automatically, so one translation layer covers every game.")
+                Text("Wine runs Windows programs. Graphics engines translate Direct3D to Metal. Cell combines them per game automatically, so one compatibility layer covers every game.")
                     .foregroundStyle(.secondary)
                 HStack {
                     Button {

@@ -12,11 +12,20 @@ import Foundation
 ///   app's window. The Mac driver can't show a window of one process inside another's, so Cell's bridge
 ///   (WebViewBridge) lifts that window out and keeps it exactly over the place it belongs.
 public enum WebView2 {
+    static let runtimeExecutableName = "msedgewebview2.exe"
+
     /// Programs that must see Windows 7: the runtime, its updater and its installer.
-    static let programs = ["msedgewebview2.exe", "MicrosoftEdgeUpdate.exe", "MicrosoftEdgeWebview2Setup.exe"]
+    static let programs = [runtimeExecutableName, "MicrosoftEdgeUpdate.exe", "MicrosoftEdgeWebview2Setup.exe"]
 
     /// Microsoft's small installer (it fetches the build that fits the Windows version it sees).
     public static let bootstrapperURL = URL(string: "https://go.microsoft.com/fwlink/p/?LinkId=2124703")!
+
+    /// CDN hosts Microsoft Edge Update downloads WebView2 payloads from; bypasses TUN fake-IP proxies cleanly.
+    static let downloadCDNHosts = [
+        "msedge.f.tlu.dl.delivery.mp.microsoft.com",
+        "msedge.b.tlu.dl.delivery.mp.microsoft.com",
+        "msedge.sf.dl.delivery.mp.microsoft.com",
+    ]
 
     /// The build that works under Wine.
     public static let workingMajorVersion = 109
@@ -62,9 +71,19 @@ public enum WebView2 {
 
     /// Whether the Visual C++ runtime of one architecture is installed (what installers look at).
     static func hasVisualCpp(_ architecture: String, in container: Container) -> Bool {
-        guard let hive = try? WineRegistryHive.load(container.prefixURL.appendingPathComponent("system.reg"), rootName: "HKEY_LOCAL_MACHINE") else { return false }
+        let hive = try? WineRegistryHive.load(container.prefixURL.appendingPathComponent("system.reg"), rootName: "HKEY_LOCAL_MACHINE")
         let keys = ["Software\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\\(architecture)",
                     "Software\\Wow6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\\(architecture)"]
-        return keys.contains { hive.value($0, "Installed")?.contains("(1)") == true }
+        if let hive, keys.contains(where: { hive.values(at: $0) != nil }) {
+            return keys.contains { hive.value($0, "Installed")?.contains("(1)") == true }
+        }
+        let folder: String
+        switch architecture.lowercased() {
+        case "x64": folder = "system32"
+        case "x86": folder = "syswow64"
+        default: return false
+        }
+        return CellServices.hasVersionedVisualCppFiles(["vcruntime140.dll", "msvcp140.dll"],
+                                                      in: container.driveC.appendingPathComponent("windows/\(folder)"))
     }
 }

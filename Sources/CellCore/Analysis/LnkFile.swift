@@ -59,14 +59,16 @@ public struct LnkFile: Hashable {
             guard let count = data.u16(at: offset) else { return nil }
             let characters = Int(count)
             offset += 2
+            let raw: String?
             if isUnicode {
-                let value = data.countedUTF16String(at: offset, characters: characters)
+                raw = data.countedUTF16String(at: offset, characters: characters)
                 offset += characters * 2
-                return value
+            } else {
+                guard let bytes = data.slice(offset, characters) else { return nil }
+                offset += characters
+                raw = String(data: bytes, encoding: .windowsCP1252) ?? String(decoding: bytes, as: UTF8.self)
             }
-            guard let bytes = data.slice(offset, characters) else { return nil }
-            offset += characters
-            return String(data: bytes, encoding: .windowsCP1252) ?? String(decoding: bytes, as: UTF8.self)
+            return raw?.trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
         }
 
         if hasName { name = readString() }

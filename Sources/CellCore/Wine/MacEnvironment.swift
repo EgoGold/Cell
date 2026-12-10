@@ -236,24 +236,36 @@ public enum FontConfigurator {
         return url.lastPathComponent
     }
 
-    public static func registryEdits(primary: CJKScript?, choices: [Choice] = installedChoices()) -> [RegistryEdit] {
+    public static func registryEdits(primary: CJKScript?, choices: [Choice] = installedChoices(),
+                                     unicodeFile: String? = fontFilePath(family: "Arial Unicode MS")) -> [RegistryEdit] {
         guard !choices.isEmpty else { return [] }
         var edits: [RegistryEdit] = []
         let substitutes = "Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes"
         let replacements = "Software\\Wine\\Fonts\\Replacements"
-        for choice in choices {
+        // Wine cannot reliably resolve the private PingFang UI collection. Rich edit
+        // controls request a face directly, so fixing SystemLink alone leaves boxes.
+        let unicodeName = unicodeFile.flatMap { path in
+            FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path).lastPathComponent : nil
+        }
+        let mapped = choices.map { choice -> Choice in
+            guard choice.fileName == "PingFangUI.ttc", let unicodeName else { return choice }
+            return Choice(script: choice.script, family: "Arial Unicode MS", fileName: unicodeName)
+        }
+        for choice in mapped {
             for windowsFont in windowsFonts[choice.script] ?? [] {
                 edits.append(.set(.localMachine, substitutes, windowsFont, .string(choice.family)))
                 edits.append(.set(.currentUser, replacements, windowsFont, .string(choice.family)))
             }
         }
         // Fallback chain for common UI fonts: the container's language first.
-        let ordered = choices.sorted { lhs, rhs in
+        let ordered = mapped.sorted { lhs, rhs in
             if lhs.script == primary { return true }
             if rhs.script == primary { return false }
             return CJKScript.allCases.firstIndex(of: lhs.script)! < CJKScript.allCases.firstIndex(of: rhs.script)!
         }
+        var seen = Set<String>()
         let links = ordered.compactMap { choice in choice.fileName.map { "\($0),\(choice.family)" } }
+            .filter { seen.insert($0).inserted }
         if !links.isEmpty {
             let systemLink = "Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink"
             for base in linkedBaseFonts {

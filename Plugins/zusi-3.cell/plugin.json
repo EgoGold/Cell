@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.zusi-3",
+  "name": "ZUSI 3 - Aerosoft Edition",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Keeps ZUSI 3 on DirectX 9 (WineD3D) with Windows 10 compatibility and automatic Microsoft Edge WebView2 109 setup.",
+  "useWhen": "ZUSI 3 reports 'The WebView2 component is not properly installed'.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1040730" },
+      { "executable": "Zusi*.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "prefer": ["crossover"]
+    },
+    "graphics": {
+      "prefer": ["wined3d", "dxvk"]
+    },
+    "wine": {
+      "windowsVersion": "win10",
+      "requiresSystemText": true
+    },
+    "notes": [
+      "Cell automatically installs Microsoft Edge WebView2 (build 109, the version compatible with Wine) when launching ZUSI 3 from Cell, or you can install it anytime from Container Settings."
+    ]
+  }
+}

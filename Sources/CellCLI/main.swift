@@ -104,6 +104,10 @@ func usage() {
       cell bottles                   Porting Kit / CrossOver / Whisky bottles on this Mac
       cell import-bottle <name|path> Bring a bottle (with Steam and games) into Cell
       cell nat-test                  Check how your network handles peer-to-peer UDP
+      cell memory snapshot [--pid <pid>] [--deep]
+      cell memory record [--duration <sec>] [--interval <sec>] [--deep-top|--deep-pid <pid>] [--deep-interval <sec>] [--output <path>]
+      cell memory analyze <path>
+      cell memory jetsam [--limit <n>]
     """)
 }
 
@@ -160,6 +164,13 @@ do {
                 if session.plan.kind != .direct { done.signal() }
             } catch {
                 printError(error.localizedDescription)
+                if fromSteamCompatibility {
+                    let context = services.library.container(id: app.containerID)
+                    let profiles = context.map { services.planner.fixes(for: app, container: $0).plugins.map(\.id) } ?? []
+                    let catalog = PluginManager.builtinDirectory?.path ?? "unavailable"
+                    printError("Steam handoff: app \(app.steamAppID ?? app.id.uuidString), built-in catalog \(catalog), matching profiles \(profiles.joined(separator: ", ")).")
+                    for error in services.plugins.loadErrors { printError("Plugin: \(error)") }
+                }
                 exitBox.message = error.localizedDescription
                 exitBox.code = 1
                 done.signal()
@@ -220,7 +231,7 @@ do {
         let plan = try services.planner.plan(app: app, container: owner, forcedBackend: backend)
         print("Engine:      \(plan.runtime.name)")
         print("Flavor:      \(plan.flavorKey) → \(plan.flavorRoot.path)")
-        print("Graphics:    \(plan.decision.reason)")
+        print("Graphics:    \(plan.graphicsName == plan.decision.backend.displayName ? plan.decision.reason : plan.graphicsName)")
         print("Fallbacks:   \(plan.decision.fallbacks.map(\.displayName).joined(separator: " → "))")
         print("Kind:        \(plan.kind.rawValue)")
         print("Command:     \(plan.commandLine)")
@@ -447,6 +458,153 @@ do {
         case .vpnBlocksUDP(let nat): print("Verdict: \(report.vpn?.name ?? "The VPN") drops UDP. Your network itself is fine\(nat.map { " (NAT \($0.rawValue))" } ?? "").")
         case .vpnFiltersSTUN: print("Verdict: UDP gets through \(report.vpn?.name ?? "the VPN"), but STUN is filtered.")
         case .udpBlocked: print("Verdict: UDP is blocked on this network.")
+        }
+
+    case "memory":
+        guard let sub = arguments.first else {
+            printError("Usage: cell memory snapshot|record|analyze|jetsam")
+            exit(2)
+        }
+        arguments.removeFirst()
+        let fmtBytes = { (b: UInt64) in ByteCountFormatter.string(fromByteCount: Int64(min(b, UInt64(Int64.max))), countStyle: .memory) }
+        switch sub {
+        case "snapshot":
+            let targetPID = option("--pid").flatMap(pid_t.init)
+            let deep = flag("--deep")
+            let sample = MemorySampler.captureSample(containers: services.library.containers, apps: services.library.apps)
+            print("System: used \(fmtBytes(sample.system.usedBytes)) / \(fmtBytes(sample.system.totalBytes)) (wired \(fmtBytes(sample.system.wiredBytes)), comp \(fmtBytes(sample.system.compressedBytes)), swap \(fmtBytes(sample.system.swapUsedBytes)), pressure \(sample.system.pressureLevel.displayName))")
+            if let pid = targetPID {
+                if let usage = MemorySampler.sampleProcess(pid: pid) {
+                    print("PID \(pid): footprint \(fmtBytes(usage.footprintBytes)), peak \(fmtBytes(usage.peakFootprintBytes)), resident \(fmtBytes(usage.residentBytes)), writes \(fmtBytes(usage.diskWriteBytes))")
+                    if deep, let snapshot = MemoryDeepSnapshot.capture(pid: pid, processName: "pid-\(pid)") {
+                        print("  VM regions: \(snapshot.totalRegions), dirty \(fmtBytes(snapshot.totalDirtyBytes)), swapped \(fmtBytes(snapshot.totalSwappedBytes))")
+                        for region in snapshot.regions.prefix(15) {
+                            print("    \(region.regionType) [\(region.category.rawValue)]: dirty+swap \(fmtBytes(region.dirtyAndSwappedBytes)), res \(fmtBytes(region.residentBytes)), reg \(region.regionCount)")
+                        }
+                    }
+                } else {
+                    printError("Could not sample PID \(pid).")
+                    exit(2)
+                }
+            } else {
+                for proc in sample.processes {
+                    print("  \(proc.pid)\t[\(proc.role.displayName)]\t\(proc.name)\tfootprint \(fmtBytes(proc.footprintBytes))\tpeak \(fmtBytes(proc.peakFootprintBytes))\twrites \(fmtBytes(proc.diskWriteBytes))")
+                }
+                if deep, let top = sample.processes.first(where: { $0.role == .game }) ?? sample.processes.first,
+                   let snapshot = MemoryDeepSnapshot.capture(pid: top.pid, processName: top.name) {
+                    print("\nDeep VM summary for \(top.name) (\(top.pid)): \(snapshot.totalRegions) regions, dirty \(fmtBytes(snapshot.totalDirtyBytes)), swapped \(fmtBytes(snapshot.totalSwappedBytes))")
+                    for region in snapshot.regions.prefix(15) {
+                        print("  \(region.regionType) [\(region.category.rawValue)]: dirty+swap \(fmtBytes(region.dirtyAndSwappedBytes)), res \(fmtBytes(region.residentBytes)), reg \(region.regionCount)")
+                    }
+                }
+            }
+
+        case "record":
+            let duration = Double(option("--duration") ?? "") ?? 60
+            let interval = max(0.5, Double(option("--interval") ?? "") ?? 2)
+            let deepTop = flag("--deep-top")
+            let deepPIDOption = option("--deep-pid").flatMap(pid_t.init)
+            let deepInterval = max(5.0, Double(option("--deep-interval") ?? "") ?? 30)
+            let outputPath = option("--output")
+            let customTitle = option("--title")
+
+            let started = Date()
+            let recorder = MemorySessionRecorder()
+            var detectedTitle = customTitle ?? "CLI Session"
+            recorder.start(title: detectedTitle, at: started)
+            let deadline = started.addingTimeInterval(duration)
+            var nextDeepAt = started
+
+            while Date() <= deadline {
+                autoreleasepool {
+                    services.library.reload()
+                    let sample = MemorySampler.captureSample(containers: services.library.containers, apps: services.library.apps)
+                    recorder.append(sample)
+                    if customTitle == nil, let game = sample.processes.first(where: { $0.role == .game }) {
+                        detectedTitle = game.name
+                    }
+                    let elapsed = Date().timeIntervalSince(started)
+                    let topSummary = sample.processes.prefix(3).map { "\($0.name)(\($0.pid))=\(fmtBytes($0.footprintBytes))" }.joined(separator: ", ")
+                    print(String(format: "[%5.1fs] sys=%@ wired=%@ comp=%@ swap=%@ (%@) | %@",
+                                 elapsed, fmtBytes(sample.system.usedBytes), fmtBytes(sample.system.wiredBytes),
+                                 fmtBytes(sample.system.compressedBytes), fmtBytes(sample.system.swapUsedBytes),
+                                 sample.system.pressureLevel.rawValue, topSummary))
+                    fflush(stdout)
+
+                    let now = Date()
+                    if (deepTop || deepPIDOption != nil) && now >= nextDeepAt {
+                        nextDeepAt = now.addingTimeInterval(deepInterval)
+                        let target: (pid: pid_t, name: String)?
+                        if let pid = deepPIDOption {
+                            let matchedName = sample.processes.first(where: { $0.pid == pid })?.name ?? "pid-\(pid)"
+                            target = (pid, matchedName)
+                        } else if let top = sample.processes.first(where: { $0.role == .game }) ?? sample.processes.first(where: { $0.role != .cell }) ?? sample.processes.first {
+                            target = (top.pid, top.name)
+                        } else {
+                            target = nil
+                        }
+                        if let target, let deep = MemoryDeepSnapshot.capture(pid: target.pid, processName: target.name) {
+                            recorder.appendDeep(deep)
+                            print("  -> deep snapshot \(target.name) (\(target.pid)): \(deep.totalRegions) regions, dirty \(fmtBytes(deep.totalDirtyBytes)), res \(fmtBytes(deep.totalResidentBytes))")
+                            fflush(stdout)
+                        }
+                    }
+                }
+                if Date() >= deadline { break }
+                Thread.sleep(forTimeInterval: interval)
+            }
+
+            guard var recording = recorder.stop() else { exit(1) }
+            if recording.title != detectedTitle {
+                recording = MemoryRecording(
+                    id: recording.id,
+                    title: detectedTitle,
+                    startedAt: recording.startedAt,
+                    endedAt: recording.endedAt,
+                    samples: recording.samples,
+                    deepSnapshots: recording.deepSnapshots,
+                    report: recording.report
+                )
+            }
+            if let outputPath {
+                let url = URL(fileURLWithPath: outputPath)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONStore.save(recording, to: url)
+                print("\nSaved recording to \(url.path)")
+            } else {
+                let store = MemoryRecordingStore()
+                let url = try store.save(recording)
+                print("\nSaved recording to \(url.path)")
+            }
+            print("\n" + recording.report.markdownSummary(recordingTitle: recording.title))
+
+        case "analyze":
+            guard let path = arguments.first else {
+                printError("Usage: cell memory analyze <path>")
+                exit(2)
+            }
+            let url = URL(fileURLWithPath: path)
+            let recording = try JSONStore.load(MemoryRecording.self, from: url)
+            let refreshed = MemoryLeakReport.analyze(samples: recording.samples, deepSnapshots: recording.deepSnapshots)
+            print(refreshed.markdownSummary(recordingTitle: recording.title))
+
+        case "jetsam":
+            let limit = option("--limit").flatMap(Int.init) ?? 10
+            let records = JetsamRecord.recentJetsamEvents(limit: limit)
+            if records.isEmpty {
+                print("No JetsamEvent-*.ips reports found in /Library/Logs/DiagnosticReports.")
+            } else {
+                for rec in records {
+                    print("\(rec.fileURL.lastPathComponent) | largest=\(rec.largestProcess ?? "-") | wired=\(fmtBytes(rec.wiredBytes)) | comp=\(fmtBytes(rec.compressedBytes)) | procs=\(rec.totalProcesses)")
+                    for p in rec.notableProcesses.prefix(8) {
+                        print("  pid=\(p.pid)\t\(p.name)\ttotal=\(fmtBytes(p.footprintBytes))\tcpu=\(fmtBytes(p.internalBytes))\tgpu/io=\(fmtBytes(p.nonInternalBytes))\treg=\(p.regionCount)\treason=\(p.reason ?? "-")")
+                    }
+                }
+            }
+
+        default:
+            printError("Unknown memory subcommand: \(sub)")
+            exit(2)
         }
 
     case "internal-download":

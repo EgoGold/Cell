@@ -28,6 +28,20 @@ final class GameHotkeyTests: XCTestCase {
         XCTAssertEqual(ProgramSettings.gameHotkeyVariables(for: game, program: "game.exe")["CELL_GAME_FORCE_QUIT"], "0")
     }
 
+    func testBackgroundPauseIsOptInAndLimitedToGames() throws {
+        var game = AppEntry(containerID: UUID(), name: "Game", kind: .steamGame, source: .steam,
+                            windowsPath: "C:\\Game.exe", steamAppID: "123")
+        game.settings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        func setting() -> String? {
+            ProgramSettings.gameHotkeyVariables(for: game, program: "game.exe")["CELL_PAUSE_IN_BACKGROUND"]
+        }
+        XCTAssertEqual(setting(), "0")
+        game.settings.pauseInBackground = true
+        XCTAssertEqual(setting(), "1")
+        game.settings.isGame = false
+        XCTAssertEqual(setting(), "0")
+    }
+
     func testRequestedStopsAreConsumedAndStalePidMarkersAreIgnored() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }

@@ -19,6 +19,8 @@ private struct SettingsForm: View {
     @State private var steamArguments = ""
     @State private var showRegistry = false
     @State private var showHostRewrites = false
+    @State private var showSteamAutoConflictsAlert = false
+    @State private var steamConflictHosts: [String] = []
 
     private var display: DisplayInfo { DisplayInfo.resolve(container.settings.displayID) }
 
@@ -28,6 +30,55 @@ private struct SettingsForm: View {
                 Button("Edit Host/DNS Rewriter…") { showHostRewrites = true }
                 Button("Network Assistant…") { model.selection = .network }
                 Toggle("Open router ports while playing (NAT-PMP / PCP / UPnP)", isOn: binding(\.settings.mapPortsWhilePlaying))
+                Toggle("Auto-scan best Steam host IPs", isOn: Binding(
+                    get: { container.settings.steamAutoBestHost },
+                    set: { enabled in
+                        var updated = model.container(container.id) ?? container
+                        updated.settings.steamAutoBestHost = enabled
+                        let state = model.services.library.state(for: updated)
+                        try? updated.settings.hostRewrites.write(
+                            for: updated,
+                            autoRules: enabled ? state.steamAutoHostRules : [:],
+                            directHosts: enabled ? Set(state.steamAutoHostDirectHosts) : []
+                        )
+                        model.save(updated)
+                        if enabled {
+                            let conflicts = SteamNetworkOptimizer.conflictingManualHosts(in: updated.settings.hostRewrites)
+                            if !conflicts.isEmpty {
+                                steamConflictHosts = conflicts
+                                showSteamAutoConflictsAlert = true
+                            }
+                        }
+                    }))
+                    .help("Finds the fastest reachable IPs for Steam Store, Community and CDN servers. Any host you already set in Host/DNS Rewriter is never overwritten.")
+                let existingConflicts = SteamNetworkOptimizer.conflictingManualHosts(in: container.settings.hostRewrites)
+                if container.settings.steamAutoBestHost {
+                    Button(model.steamNetworkScanning ? "Scanning & Reconnecting Steam…" : "Scan Best Steam IPs & Fast Reconnect") {
+                        model.fastReconnectSteam(in: container)
+                    }
+                    .disabled(model.steamNetworkScanning)
+                    Toggle("Scan before launching Steam", isOn: binding(\.settings.steamScanBeforeLaunch))
+                        .help("First launch scans all hosts into saved config; later launches reuse saved IPs immediately while the live monitor keeps standby IPs ready.")
+                    Toggle("Auto-switch unavailable hosts while Steam runs", isOn: binding(\.settings.steamRealtimeAutoSwitch))
+                        .help("Checks active Steam host IPs while Steam is running and automatically switches any host that becomes unreachable.")
+                    if !existingConflicts.isEmpty {
+                        Text("Manual Host/DNS Rewriter rules already exist for: \(existingConflicts.joined(separator: ", ")). Auto-scan will skip those hosts.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    SteamNetworkScanDetails(model: model, container: container)
+                } else if model.steamNetworkScanning {
+                    SteamNetworkScanDetails(model: model, container: container)
+                }
+            }
+            Section {
+                Toggle("Automatically switch audio output when headphones or speakers are plugged in", isOn: Binding(
+                    get: { model.settings.autoSwitchAudioOutput },
+                    set: { value in model.updateSettings { $0.autoSwitchAudioOutput = value } }))
+            } header: {
+                Text("Audio")
+            } footer: {
+                Text("Automatically switches your Mac and running Windows games to external speakers, headphones or USB audio devices as soon as you plug them in.")
             }
             Section {
                 LabeledContent("Windows registry") {
@@ -51,7 +102,11 @@ private struct SettingsForm: View {
                     Button("Install") { model.installEpicGamesLauncher(in: container) }
                 }
                 LabeledContent("Visual C++ runtimes") {
-                    Button("Install") { model.installVisualCpp(in: container) }
+                    if CellServices.hasVisualCppRuntimes(container) {
+                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Button("Install") { model.installVisualCpp(in: container) }
+                    }
                 }
                 LabeledContent(".NET Framework 4.8") {
                     if CellServices.hasDotNetFramework(container) {
@@ -61,8 +116,16 @@ private struct SettingsForm: View {
                             .help("Microsoft's .NET in place of Wine Mono, for .NET programs that need it (Plain Craft Launcher, many tools). About 110 MB; a few minutes.")
                     }
                 }
+                LabeledContent("Microsoft Edge WebView2") {
+                    if let version = WebView2.installedVersion(in: container), WebView2.isReady(in: container) {
+                        Label("Installed (\(version))", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                    } else {
+                        Button("Install") { model.installWebView2(in: container) }
+                            .help("Installs Edge WebView2 (build 109, the version compatible with Wine) for tools and games like ZUSI 3.")
+                    }
+                }
                 if !container.isDefault {
-                    LabeledContent("Default translation layer") {
+                    LabeledContent("Default compatibility layer") {
                         Button("Make Default") { model.makeDefault(container) }
                     }
                 }
@@ -71,7 +134,7 @@ private struct SettingsForm: View {
             Section {
                 Picker("Wine engine", selection: binding(\.runtimeID)) {
                     if container.runtimeID == nil { Text("Recommended").tag(String?.none) }
-                    ForEach(model.runtimes) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
+                    ForEach(model.runtimes.filter { $0.isAvailable(in: container.id) }) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
                 }
                 Picker("Graphics engine", selection: binding(\.settings.preferredBackend)) {
                     Text("Automatic per game (recommended)").tag(GraphicsBackend?.none)
@@ -80,7 +143,7 @@ private struct SettingsForm: View {
             } header: {
                 Text("Engines")
             } footer: {
-                Text("One translation layer runs every graphics engine. Cell chooses D3DMetal, DXMT, DXVK or WineD3D for each game when it starts.")
+                Text("One compatibility layer runs every graphics engine. Cell chooses D3DMetal, DXMT, DXVK or WineD3D for each game when it starts.")
             }
 
             Section {
@@ -120,6 +183,8 @@ private struct SettingsForm: View {
             }
 
             Section {
+                Toggle("VSync for apps", isOn: binding(\.settings.verticalSyncForApps))
+                    .help("Includes Steam. Games use their own VSync settings until you override them on the game page.")
                 Toggle("Metal performance HUD", isOn: binding(\.settings.metalHUD))
                 Toggle("MetalFX upscaling", isOn: binding(\.settings.metalFXUpscaling))
                 if container.settings.metalFXUpscaling {
@@ -172,6 +237,14 @@ private struct SettingsForm: View {
 
             Section {
                 Toggle("Fix Steam's black or blank window", isOn: binding(\.settings.steamStabilityMode))
+                Toggle("Lighter Steam Library", isOn: binding(\.settings.steamLightLibrary))
+                    .help("Turns on Steam’s Low Bandwidth and Low Performance modes at startup to reduce artwork loading and animations. Turn this off to manage those settings in Steam.")
+                Toggle("Use Steam’s smooth scrolling setting", isOn: binding(\.settings.steamSmoothScrolling))
+                    .help("Turn off to skip scroll animations in Steam web views.")
+                    .disabled(!container.settings.steamStabilityMode)
+                Toggle("Skip Steam Friends & Chat at startup", isOn: binding(\.settings.steamSkipFriendsUI))
+                Toggle("Skip Steam startup store & ads", isOn: binding(\.settings.steamSkipStartupAds))
+                    .help("Opens Steam directly to your Library instead of the Store, hides the startup Special Offers/News popup, and hides store recommendations on the Home screen. Turn this off to manage those settings in Steam.")
                 Picker("When a game needs another graphics engine", selection: binding(\.settings.steamRestartPolicy)) {
                     ForEach(SteamRestartPolicy.allCases) { policy in Text(policy.displayName).tag(policy) }
                 }
@@ -197,6 +270,11 @@ private struct SettingsForm: View {
             }
         }
         .formStyle(.grouped)
+        .alert("Manual Host/DNS rules kept", isPresented: $showSteamAutoConflictsAlert) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Host/DNS Rewriter already defines rules for \(steamConflictHosts.joined(separator: ", ")). Steam Auto Best-IP Scan will skip those hosts and keep your manual rules.")
+        }
         .sheet(isPresented: $showHostRewrites) { HostRewritesEditor(model: model, container: container) }
         .sheet(isPresented: $showRegistry) {
             VStack(spacing: 0) {

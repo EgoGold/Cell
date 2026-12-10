@@ -134,6 +134,7 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         let segment: Int?
         let source: Int
         let slot: Int
+        let requestedStart: Int64?
     }
 
     struct Segment: Codable {
@@ -226,6 +227,9 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         var speedAtRaise: Double = 0
         var errorsSinceRaise = 0
         var mirrorsDisabled = false
+        var expectedETag: String?
+        var expectedMD5: String?
+        var forceSingleStream = false
         /// Reconnecting can't help (the file is gone, the disk is full).
         var permanentFailure = false
         var reconnectAttempts = 0
@@ -492,6 +496,8 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         job.lastRaise = Date()
         job.speedAtRaise = 0
         job.errorsSinceRaise = 0
+        job.expectedETag = nil
+        job.expectedMD5 = nil
         for index in job.segments.indices { job.segments[index].retries = 0 }
         do {
             try openFile(job)
@@ -533,7 +539,7 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         request.timeoutInterval = 15
         let task = session(for: slot).dataTask(with: request)
-        routes[ObjectIdentifier(task)] = Route(job: job, segment: nil, source: index, slot: slot)
+        routes[ObjectIdentifier(task)] = Route(job: job, segment: nil, source: index, slot: slot, requestedStart: nil)
         task.resume()
     }
 
@@ -562,10 +568,38 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         }
     }
 
+    /// Parses `"bytes <start>-<end>/<total>"` from HTTP 206 `Content-Range`, rejecting wildcard or malformed headers.
+    static func parseContentRange(_ value: String?) -> (start: Int64, end: Int64, total: Int64)? {
+        guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.lowercased().hasPrefix("bytes ") else { return nil }
+        let spec = raw.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        let slashParts = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard slashParts.count == 2,
+              let total = Int64(slashParts[1].trimmingCharacters(in: .whitespaces)), total > 0 else { return nil }
+        let dashParts = slashParts[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard dashParts.count == 2,
+              let start = Int64(dashParts[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int64(dashParts[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0, start <= end, end < total else { return nil }
+        return (start, end, total)
+    }
+
+    /// Extracts a 32-char hex MD5 checksum from a strong HTTP `ETag` header (rejecting weak `W/` and multipart `...-N` tags).
+    static func strongMD5ETag(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !trimmed.hasPrefix("W/") else { return nil }
+        let unquoted = (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\"") && trimmed.count >= 2)
+            ? String(trimmed.dropFirst().dropLast())
+            : trimmed
+        guard unquoted.count == 32,
+              unquoted.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        return unquoted.lowercased()
+    }
+
     /// Total size from `Content-Range: bytes 0-0/12345`.
     static func totalFromContentRange(_ value: String?) -> Int64? {
-        guard let value, let slash = value.lastIndex(of: "/") else { return nil }
-        return Int64(value[value.index(after: slash)...].trimmingCharacters(in: .whitespaces))
+        parseContentRange(value)?.total
     }
 
     /// Picks the server for the next connection: one that hasn't been measured yet, otherwise the one that
@@ -702,13 +736,15 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         guard let slot = takeSlot() else { return }
         var request = URLRequest(url: source.resolvedURL ?? source.source.url)
         let segment = job.segments[index]
+        var requestedStart: Int64? = nil
         if job.rangesSupported && !job.singleStream {
             request.setValue("bytes=\(segment.current)-\(segment.end)", forHTTPHeaderField: "Range")
+            requestedStart = segment.current
         }
         let task = session(for: slot).dataTask(with: request)
         job.tasks[index] = Running(task: task, source: sourceIndex, slot: slot, lastData: Date())
         source.active += 1
-        routes[ObjectIdentifier(task)] = Route(job: job, segment: index, source: sourceIndex, slot: slot)
+        routes[ObjectIdentifier(task)] = Route(job: job, segment: index, source: sourceIndex, slot: slot, requestedStart: requestedStart)
         task.resume()
     }
 
@@ -896,10 +932,15 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         let part = job.partURL
         let destination = job.destination
         let expected = job.sha256
+        let expectedMD5 = job.expectedMD5
+        let usedMultiRange = job.rangesSupported && !job.singleStream
         let usedMirrors = job.sources.contains { $0.source.isMirror && $0.received > 0 }
         DispatchQueue.global(qos: .userInitiated).async {
             var result: Result<URL, Error>
             if let expected, Self.sha256(of: part) != expected {
+                try? FileManager.default.removeItem(at: part)
+                result = .failure(DownloadError.checksumMismatch(destination.lastPathComponent))
+            } else if expected == nil, let expectedMD5, Self.md5(of: part) != expectedMD5 {
                 try? FileManager.default.removeItem(at: part)
                 result = .failure(DownloadError.checksumMismatch(destination.lastPathComponent))
             } else {
@@ -927,6 +968,11 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
                         job.mirrorsDisabled = true
                         job.state = .queued
                         self.begin(job)
+                    } else if case DownloadError.checksumMismatch = error, usedMultiRange, !job.forceSingleStream {
+                        // Guard against silent server range-offset mismatch by retrying as one clean stream.
+                        job.forceSingleStream = true
+                        job.state = .queued
+                        self.begin(job)
                     } else {
                         self.fail(job, error.localizedDescription, permanent: true)
                     }
@@ -940,6 +986,14 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         var hasher = SHA256()
+        while let chunk = try? handle.read(upToCount: 8 * 1024 * 1024), !chunk.isEmpty { hasher.update(data: chunk) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func md5(of url: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
         while let chunk = try? handle.read(upToCount: 8 * 1024 * 1024), !chunk.isEmpty { hasher.update(data: chunk) }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
@@ -1118,9 +1172,16 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
             guard job.state.isRunning else { return }
             source.resolvedURL = response.url ?? source.source.url
             let rangeTotal = status == 206 ? Self.totalFromContentRange(http?.value(forHTTPHeaderField: "Content-Range")) : nil
-            if let total = rangeTotal {
+            if let total = rangeTotal, !job.forceSingleStream {
                 source.reportedTotal = total
                 let trusted = !source.source.isMirror
+                if trusted,
+                   let rawETag = http?.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespaces),
+                   !rawETag.isEmpty,
+                   !rawETag.hasPrefix("W/") {
+                    job.expectedETag = rawETag
+                    job.expectedMD5 = Self.strongMD5ETag(rawETag)
+                }
                 let known: Int64? = job.expectedSize ?? (job.totalIsTrusted && job.total > 0 ? job.total : nil)
                 if let known, known != total {
                     source.phase = .failed
@@ -1145,7 +1206,11 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
             } else if (200..<300).contains(status) {
                 source.phase = .noRanges
                 source.problem = "can't resume (no range support)"
-                if job.total < 0, response.expectedContentLength > 0 { job.total = response.expectedContentLength }
+                if let total = rangeTotal, job.total < 0 {
+                    job.total = total
+                } else if job.total < 0, response.expectedContentLength > 0 {
+                    job.total = response.expectedContentLength
+                }
                 checkSourcesLeft(job, reason: "no server supports ranges")
             } else {
                 source.phase = .failed
@@ -1158,6 +1223,27 @@ public final class DownloadManager: NSObject, URLSessionDataDelegate, @unchecked
         }
 
         if status == 206 || (job.singleStream && (200..<300).contains(status)) {
+            if status == 206 && !job.singleStream {
+                let parsed = Self.parseContentRange(http?.value(forHTTPHeaderField: "Content-Range"))
+                let rangeMatches = parsed != nil
+                    && parsed?.start == route.requestedStart
+                    && index < job.segments.count
+                    && parsed?.start == job.segments[index].current
+                    && (job.total <= 0 || parsed?.total == job.total)
+                let respETag = http?.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespaces)
+                let etagMatches: Bool = {
+                    guard let expectedETag = job.expectedETag,
+                          let respETag, !respETag.isEmpty, !respETag.hasPrefix("W/") else { return true }
+                    return respETag == expectedETag
+                }()
+                guard rangeMatches && etagMatches else {
+                    completionHandler(.cancel)
+                    release(job, segment: index)
+                    penalize(job, route.source, "sent mismatched byte range")
+                    requeue(job, index, after: 0.5)
+                    return
+                }
+            }
             if job.singleStream, job.total <= 0, response.expectedContentLength > 0 {
                 job.total = response.expectedContentLength
                 job.segments[index].end = job.total - 1

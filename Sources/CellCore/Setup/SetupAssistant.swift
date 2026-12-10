@@ -3,7 +3,7 @@ import Foundation
 /// One thing the automatic setup does.
 public struct SetupStep: Identifiable, Hashable, Sendable {
     public enum Kind: String, CaseIterable, Sendable {
-        case reuseEngines, downloadWine, downloadDXMT, findD3DMetal, importBottles, prepareContainer, installSteam, installRuntimes
+        case installRosetta, reuseEngines, downloadWine, downloadDXMT, findD3DMetal, importBottles, prepareContainer, installSteam, installRuntimes
     }
 
     public var id: Kind { kind }
@@ -14,8 +14,18 @@ public struct SetupStep: Identifiable, Hashable, Sendable {
     public var needed: Bool
 }
 
-/// First-run setup: gets every engine and runtime a game needs, with no decisions for the user.
+/// First-run setup for Wine and its dependencies.
 public enum SetupAssistant {
+    public static func needsRosetta() -> Bool {
+        #if arch(arm64)
+        let result = try? ProcessRunner.run(URL(fileURLWithPath: "/usr/bin/arch"),
+                                            arguments: ["-x86_64", "/usr/bin/true"], timeout: 2)
+        return result?.succeeded != true
+        #else
+        return false
+        #endif
+    }
+
     public static func steps(services: CellServices) -> [SetupStep] {
         let runtimes = services.runtimes.runtimes
         let components = services.components
@@ -32,6 +42,9 @@ public enum SetupAssistant {
             || bottles.contains(where: \.hasSteam)
 
         return [
+            SetupStep(kind: .installRosetta, title: "Rosetta 2",
+                      detail: "Wine needs Rosetta on Apple silicon. macOS will show its installation instructions and license.",
+                      needed: needsRosetta()),
             SetupStep(kind: .reuseEngines, title: "Reuse engines already on this Mac",
                       detail: engines.isEmpty ? "Nothing to reuse." : engines.map(\.title).joined(separator: ", ") + " — cloned, no extra disk space",
                       needed: !engines.isEmpty),
@@ -41,9 +54,9 @@ public enum SetupAssistant {
             SetupStep(kind: .downloadDXMT, title: "Download DXMT \(dxmt?.version ?? "")",
                       detail: "Fast DirectX 10/11 → Metal (\((dxmt?.sizeBytes ?? 0).byteDescriptionCore)).",
                       needed: !hasDXMT && dxmt != nil),
-            SetupStep(kind: .findD3DMetal, title: "Find D3DMetal",
-                      detail: "Apple's DirectX 12 → Metal translator, taken from the Game Porting Toolkit or an engine on this Mac.",
-                      needed: !hasD3DMetal),
+            SetupStep(kind: .findD3DMetal, title: "Apple Game Porting Toolkit",
+                      detail: "Get Apple’s Windows evaluation environment for DirectX 12 games. Cell can import its D3DMetal graphics engine from Downloads or from a disk image you choose.",
+                      needed: !hasD3DMetal || !newToolkitDownloads(services: services).isEmpty),
             SetupStep(kind: .importBottles, title: "Bring over your games",
                       detail: bottles.isEmpty ? "No Porting Kit, CrossOver or Whisky bottles found."
                         : bottles.map { "\($0.name) (\($0.summary))" }.joined(separator: "; "),
@@ -63,6 +76,9 @@ public enum SetupAssistant {
     public static func run(_ kind: SetupStep.Kind, services: CellServices, status: @escaping @Sendable (String) -> Void,
                            progress: Downloader.Progress? = nil) async throws -> String {
         switch kind {
+        case .installRosetta:
+            if needsRosetta() { throw SetupDependencyError("Complete the Rosetta installation from Setup.") }
+            return "Rosetta is ready."
         case .reuseEngines:
             let runtimes = services.runtimes.runtimes
             let engines = RuntimeManager.importSuggestions()
@@ -88,13 +104,15 @@ public enum SetupAssistant {
 
         case .findD3DMetal:
             status("Looking for D3DMetal…")
-            for source in d3dMetalCandidates(services: services) {
+            let downloads = newToolkitDownloads(services: services)
+            let candidates = downloads.isEmpty ? d3dMetalCandidates(services: services) : downloads
+            for source in candidates {
                 status("Importing D3DMetal from \(source.lastPathComponent)…")
                 if let component = try? services.components.importD3DMetal(from: source) {
-                    return "Imported D3DMetal \(component.version) from \(source.lastPathComponent)."
+                    return "Imported D3DMetal \(component.version). You can delete the downloaded disk image."
                 }
             }
-            return "Not found. DirectX 12 games need it: download Apple's Game Porting Toolkit (free Apple ID) and Cell picks it up from Downloads."
+            throw SetupDependencyError("Download the Windows evaluation environment from Apple, then choose Import Toolkit or run Setup again.")
 
         case .importBottles:
             let bottles = BottleImporter.discover().filter { !services.isImported($0) }
@@ -125,18 +143,25 @@ public enum SetupAssistant {
         }
     }
 
-    /// Game Porting Toolkit images in Downloads, mounted toolkits, and engines that contain D3DMetal.
+    /// New Apple disk images take priority over a graphics engine already on the Mac.
+    static func newToolkitDownloads(services: CellServices) -> [URL] {
+        let imported = Set(services.components.components.filter { $0.kind == .d3dmetal }.map(\.origin))
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
+        let files = (try? FileManager.default.contentsOfDirectory(at: downloads, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        return files.filter { file in
+            let lower = file.lastPathComponent.lowercased()
+            return file.pathExtension.lowercased() == "dmg" && !imported.contains(file.path)
+                && ["game porting", "game_porting", "evaluation environment", "evaluation_environment", "gptk"].contains(where: lower.contains)
+        }.sorted {
+            let first = try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            let second = try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            return (first ?? .distantPast) > (second ?? .distantPast)
+        }
+    }
+
     static func d3dMetalCandidates(services: CellServices) -> [URL] {
         var candidates = services.components.d3dMetalSources().map(\.url)
-        let downloads = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads")
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: downloads.path)) ?? [] {
-            let lower = name.lowercased()
-            guard lower.hasSuffix(".dmg") else { continue }
-            if lower.contains("game porting") || lower.contains("game_porting") || lower.contains("evaluation environment")
-                || lower.contains("gptk") {
-                candidates.append(downloads.appendingPathComponent(name))
-            }
-        }
         for runtime in services.runtimes.runtimes where runtime.bundled(.d3dmetal) != nil {
             candidates.append(runtime.wineRoot)
         }
@@ -152,6 +177,11 @@ public enum SetupAssistant {
         // Wine's own placeholders carry a signature right after the DOS header.
         return header.count == 128 && header.range(of: Data("Wine ".utf8)) == nil
     }
+}
+
+private struct SetupDependencyError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
 }
 
 extension Int64 {

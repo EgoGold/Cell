@@ -30,21 +30,85 @@ public enum WineProcessScanner {
     public static func scan(containers: [Container], runtimesRoot: URL = CellPaths.runtimes) -> [WineProcess] {
         let root = canonicalPath(runtimesRoot.path)
         let prefixes = containers.filter { $0.platform == .windows }
-            .map { ($0.id, canonicalPath($0.prefixURL.path) + "/") }
+            .map { (id: $0.id, prefix: canonicalPath($0.prefixURL.path) + "/", driveC: canonicalPath($0.driveC.path)) }
         var result: [WineProcess] = []
         for pid in allPIDs() where pid > 0 {
             guard let path = executablePath(of: pid), path.hasPrefix(root),
                   let cwd = currentDirectory(of: pid),
-                  let container = prefixes.first(where: { cwd.hasPrefix($0.1) || cwd + "/" == $0.1 }),
-                  let arguments = arguments(of: pid), let executable = windowsExecutable(in: arguments) else { continue }
-            let process = WineProcess(pid: pid, containerID: container.0, executable: executable, startedAt: startTime(of: pid))
+                  let container = prefixes.first(where: { cwd.hasPrefix($0.prefix) || cwd + "/" == $0.prefix }),
+                  let arguments = arguments(of: pid),
+                  let executable = windowsExecutable(in: arguments, driveC: container.driveC) else { continue }
+            let process = WineProcess(pid: pid, containerID: container.id, executable: executable, startedAt: startTime(of: pid))
             if helpers.contains(process.executableName) { continue }
             result.append(process)
         }
         return result
     }
 
-    /// A process of a container's Wine session, whatever it is: a program, one of Wine's helpers, a crash debugger,
+    /// Every process of a container's Wine session with executable details (games, Steam, wineserver, and Wine helpers).
+    public struct DetailedSessionProcess: Hashable, Sendable {
+        public var pid: pid_t
+        public var containerID: UUID
+        public var name: String
+        public var executable: String
+        public var startedAt: Date?
+        public var isServer: Bool
+
+        public init(pid: pid_t, containerID: UUID, name: String, executable: String, startedAt: Date?, isServer: Bool) {
+            self.pid = pid
+            self.containerID = containerID
+            self.name = name
+            self.executable = executable
+            self.startedAt = startedAt
+            self.isServer = isServer
+        }
+    }
+
+    /// Scans once across all Windows containers and returns every belonging Wine process (games, Steam, wineserver, helpers).
+    public static func detailedProcesses(containers: [Container], runtimesRoot: URL = CellPaths.runtimes) -> [DetailedSessionProcess] {
+        let root = canonicalPath(runtimesRoot.path) + "/"
+        let windowsContainers = containers.filter { $0.platform == .windows }.map { container in
+            (
+                id: container.id,
+                prefix: canonicalPath(container.prefixURL.path),
+                driveC: canonicalPath(container.driveC.path),
+                serverDirectory: WineCommands.serverDirectory(for: container).map(canonicalPath)
+            )
+        }
+        guard !windowsContainers.isEmpty else { return [] }
+        let selfPID = getpid()
+        var result: [DetailedSessionProcess] = []
+        for pid in allPIDs() where pid > 0 && pid != selfPID {
+            guard let path = executablePath(of: pid), path.hasPrefix(root), let cwd = currentDirectory(of: pid) else { continue }
+            if path.hasSuffix("/wineserver") {
+                guard let match = windowsContainers.first(where: { $0.serverDirectory == cwd }) else { continue }
+                result.append(DetailedSessionProcess(
+                    pid: pid,
+                    containerID: match.id,
+                    name: "wineserver",
+                    executable: "wineserver",
+                    startedAt: startTime(of: pid),
+                    isServer: true
+                ))
+                continue
+            }
+            guard let match = windowsContainers.first(where: { cwd == $0.prefix || cwd.hasPrefix($0.prefix + "/") }) else { continue }
+            let executable = arguments(of: pid).flatMap { windowsExecutable(in: $0, driveC: match.driveC) }
+                ?? URL(fileURLWithPath: path).lastPathComponent
+            let name = String(executable.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last ?? Substring(executable))
+            result.append(DetailedSessionProcess(
+                pid: pid,
+                containerID: match.id,
+                name: name.isEmpty ? "wine" : name,
+                executable: executable,
+                startedAt: startTime(of: pid),
+                isServer: false
+            ))
+        }
+        return result
+    }
+
+    /// Every process of a container's Wine session, whatever it is: a program, one of Wine's helpers, a crash debugger,
     /// or the wineserver itself.
     public struct SessionProcess: Hashable, Sendable {
         public var pid: pid_t
@@ -54,21 +118,9 @@ public enum WineProcessScanner {
 
     /// Every process of a container's Wine session (also ones Cell didn't start and ones left from an older session).
     public static func sessionProcesses(of container: Container, runtimesRoot: URL = CellPaths.runtimes) -> [SessionProcess] {
-        let root = canonicalPath(runtimesRoot.path) + "/"
-        let prefix = canonicalPath(container.prefixURL.path)
-        let serverDirectory = WineCommands.serverDirectory(for: container).map(canonicalPath)
-        var result: [SessionProcess] = []
-        for pid in allPIDs() where pid > 0 && pid != getpid() {
-            guard let path = executablePath(of: pid), path.hasPrefix(root), let cwd = currentDirectory(of: pid) else { continue }
-            let isServer = path.hasSuffix("/wineserver")
-            if isServer {
-                guard let serverDirectory, cwd == serverDirectory else { continue }
-            } else {
-                guard cwd == prefix || cwd.hasPrefix(prefix + "/") else { continue }
-            }
-            result.append(SessionProcess(pid: pid, startedAt: startTime(of: pid) ?? .distantPast, isServer: isServer))
+        detailedProcesses(containers: [container], runtimesRoot: runtimesRoot).map {
+            SessionProcess(pid: $0.pid, startedAt: $0.startedAt ?? .distantPast, isServer: $0.isServer)
         }
-        return result
     }
 
     /// Processes left over from an earlier session of the container: a Wine program can't outlive its wineserver
@@ -122,11 +174,20 @@ public enum WineProcessScanner {
     }
 
     /// The first argument that looks like a Windows program path (Wine puts it after the loader).
-    static func windowsExecutable(in arguments: [String]) -> String? {
+    static func windowsExecutable(in arguments: [String], driveC: String? = nil) -> String? {
         for argument in arguments {
             let trimmed = argument.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
-            guard trimmed.count > 3, trimmed.dropFirst().hasPrefix(":\\"), let range = trimmed.range(of: ".exe", options: [.caseInsensitive]) else { continue }
-            return String(trimmed[..<range.upperBound])
+            if trimmed.count > 3, trimmed.dropFirst().hasPrefix(":\\"),
+               let range = trimmed.range(of: ".exe", options: [.caseInsensitive]) {
+                return String(trimmed[..<range.upperBound])
+            }
+            // Steam and other games started via a macOS path expose that path in argv.
+            if let driveC, trimmed.hasPrefix("/"), trimmed.lowercased().hasSuffix(".exe") {
+                let path = canonicalPath(trimmed)
+                if path.hasPrefix(driveC + "/") {
+                    return "C:" + path.dropFirst(driveC.count).replacingOccurrences(of: "/", with: "\\")
+                }
+            }
         }
         return nil
     }

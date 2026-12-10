@@ -2,6 +2,13 @@ import Foundation
 
 /// Downloadable engines. Users can always import their own instead.
 public enum Catalog {
+    static let horizonWine = CatalogEntry(
+        id: "highball-wine-11-r30", kind: .wine, name: "Highball Wine", version: "11.0 (revision 30)",
+        url: URL(string: "https://github.com/gauthierpiarrette/highball-engine/releases/download/engine-wine-11.0-20261112T101620Z-gst-rpath-0030/engine-wine-11.0-20261112T101620Z-gst-rpath-0030.tar.gz")!,
+        sizeBytes: 335_456_362, sha256: "94936e0dc184e9fba4e202f8ec165c5e8bbbfea1bbed43730ceaa14b8a3bbd46",
+        notes: "Wine 11 with the Windows app-package support needed by Forza Horizon.",
+        supportsD3DMetal: true, supportsDXMT: nil, recommended: false)
+
     public static let entries: [CatalogEntry] = [
         CatalogEntry(
             id: "sikarugir-wine-10.0-revision-8", kind: .wine, name: "Sikarugir Wine", version: "10.0 (revision 8)",

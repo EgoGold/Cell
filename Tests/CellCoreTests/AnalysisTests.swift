@@ -4,7 +4,8 @@ import XCTest
 /// Builds small but valid PE files in memory.
 enum PEFixture {
     /// A 64-bit GUI PE with an import table importing `dlls` and one delay import.
-    static func make(machine: UInt16 = 0x8664, imports dlls: [String], delayImports: [String] = [], dotNet: Bool = false) -> Data {
+    static func make(machine: UInt16 = 0x8664, imports dlls: [String], delayImports: [String] = [], dotNet: Bool = false,
+                     withVersion: Bool = false) -> Data {
         var data = Data(count: 0x600)
         func put16(_ value: UInt16, _ offset: Int) { data[offset] = UInt8(value & 0xFF); data[offset + 1] = UInt8(value >> 8) }
         func put32(_ value: UInt32, _ offset: Int) { for i in 0..<4 { data[offset + i] = UInt8((value >> (8 * UInt32(i))) & 0xFF) } }
@@ -56,6 +57,27 @@ enum PEFixture {
             put32(rva(0x500), directories + 14 * 8)
             put32(72, directories + 14 * 8 + 4)
         }
+        if withVersion {
+            let resources = 0x380
+            let version = 0x400
+            put32(rva(resources), directories + 16)
+            put32(0x100, directories + 20)
+            // RT_VERSION, resource ID, and language directories, followed by the data entry.
+            for (offset, id, target) in [(0, 16, 0x8000_0018), (24, 1, 0x8000_0030), (48, 1033, 72)] {
+                put16(1, resources + offset + 14)
+                put32(UInt32(id), resources + offset + 16)
+                put32(UInt32(target), resources + offset + 20)
+            }
+            put32(rva(version), resources + 72)
+            put32(92, resources + 76)
+            put16(92, version)
+            put16(52, version + 2)
+            for (index, codeUnit) in "VS_VERSION_INFO".utf16.enumerated() {
+                put16(codeUnit, version + 6 + index * 2)
+            }
+            put32(0xFEEF_04BD, version + 40)
+            put32((14 << 16) | 51, version + 48)
+        }
         return data
     }
 }
@@ -102,6 +124,17 @@ final class AnalysisTests: XCTestCase {
         XCTAssertEqual(analysis.unityProduct, "My Game")
         XCTAssertEqual(analysis.steamAppID, "480")
         XCTAssertEqual(CellServices.preferredName(for: dir.appendingPathComponent("MyGame.exe"), analysis: analysis), "My Game")
+    }
+
+    func testDetectsD3D12RedistAgilitySDK() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cell-redist-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("D3D12-REDIST"), withIntermediateDirectories: true)
+        try PEFixture.make(imports: ["kernel32.dll"]).write(to: dir.appendingPathComponent("Game.exe"))
+        try Data().write(to: dir.appendingPathComponent("D3D12-REDIST/D3D12Core.dll"))
+
+        let analysis = AppAnalyzer.analyze(executable: dir.appendingPathComponent("Game.exe"))
+        XCTAssertTrue(analysis.hasD3D12AgilitySDK)
     }
 
     func testInstallerHeuristic() {
@@ -154,6 +187,24 @@ final class AnalysisTests: XCTestCase {
         let link = try XCTUnwrap(LnkFile(data: data))
         XCTAssertEqual(link.targetPath, #"C:\Games\Hero\hero.exe"#)
         XCTAssertEqual(link.arguments, "-safe")
+
+        // Trailing NULs stored inside counted .lnk strings must be stripped cleanly.
+        var nulData = Data(count: 76)
+        nulData[0] = 0x4C
+        let nulFlags: UInt32 = 0x2 | 0x10 | 0x20 | 0x80 // HasLinkInfo | HasWorkingDir | HasArguments | IsUnicode
+        for i in 0..<4 { nulData[20 + i] = UInt8((nulFlags >> (8 * UInt32(i))) & 0xFF) }
+        nulData.append(linkInfo)
+        let dirWithNul = #"C:\Program Files (x86)\ACLOS"# + "\0"
+        nulData.append(contentsOf: [UInt8(dirWithNul.utf16.count), 0])
+        for unit in dirWithNul.utf16 { nulData.append(UInt8(unit & 0xFF)); nulData.append(UInt8(unit >> 8)) }
+        let argNul = "\0"
+        nulData.append(contentsOf: [UInt8(argNul.utf16.count), 0])
+        for unit in argNul.utf16 { nulData.append(UInt8(unit & 0xFF)); nulData.append(UInt8(unit >> 8)) }
+        let stripped = try XCTUnwrap(LnkFile(data: nulData))
+        XCTAssertEqual(stripped.workingDirectory, #"C:\Program Files (x86)\ACLOS"#)
+        XCTAssertEqual(stripped.arguments, "")
+        XCTAssertTrue(AppAnalyzer.looksLikeInstaller(name: "uninst.exe", description: nil))
+        XCTAssertTrue(AppAnalyzer.looksLikeInstaller(name: "卸载无畏契约.exe", description: nil))
     }
 
     func testBinarySearchIsCaseInsensitiveAndFindsWideStrings() throws {
@@ -166,5 +217,23 @@ final class AnalysisTests: XCTestCase {
         XCTAssertFalse(FileOps.fileContains(file, token: "d3d12.dll"))
         XCTAssertTrue(FileOps.fileContains(file, token: "D3D12.DLL", includeUTF16: true))
         XCTAssertFalse(FileOps.fileContains(file, token: "dxmt", includeUTF16: true))
+    }
+
+    func testUnrealShippingExecutableResolvesSameNameNestedBinary() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("cell-tsw4-\(UUID().uuidString)", isDirectory: true)
+        let binaries = root.appendingPathComponent("TS2Prototype/Binaries/Win64", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: binaries, withIntermediateDirectories: true)
+
+        let stub = root.appendingPathComponent("TrainSimWorld.exe")
+        let nested = binaries.appendingPathComponent("TrainSimWorld.exe")
+        try Data(count: 2048).write(to: stub)
+        try Data(count: 512 * 1024).write(to: nested)
+        XCTAssertNil(AppAnalyzer.unrealShippingExecutable(near: stub), "ignores nested files smaller than 1 MB")
+
+        try Data(count: 2 * 1024 * 1024).write(to: nested)
+        XCTAssertEqual(AppAnalyzer.unrealShippingExecutable(near: stub)?.resolvingSymlinksInPath(), nested.resolvingSymlinksInPath())
+        XCTAssertNil(AppAnalyzer.unrealShippingExecutable(near: nested), "never loops when already in Binaries/Win64")
     }
 }

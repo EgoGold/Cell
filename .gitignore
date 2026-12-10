@@ -5,5 +5,18 @@ build/
 *.xcodeproj/xcuserdata/
 .swiftpm/
 
+# Local archives, scratch & private logs
+Archive.zip
+BUG_PROGRESS.md
+AGENTS.md
+icons/
+
+# Generated helper binaries & Python cache (rebuilt by Scripts/build-app.sh)
+Tools/pe/__pycache__/
+Tools/game-hotkey/cell-game-hotkey
+Tools/dock-name/libdockname.dylib
+Tools/*/*.exe
+
 # macOS
 .DS_Store
+*.textClipping

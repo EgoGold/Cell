@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.endless-legend",
+  "name": "ENDLESS Legend",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Keeps ENDLESS Legend on DirectX 9 (WineD3D) with Apple Silicon CPU feature masking and borderless window scaling.",
+  "useWhen": "ENDLESS Legend fails to initialize graphics or suffers cursor/display scaling issues.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "289130" },
+      { "executable": "EndlessLegend.exe" }
+    ]
+  },
+  "fixes": {
+    "graphics": {
+      "prefer": ["wined3d", "dxvk"],
+      "avoid": ["d3dmetal"]
+    },
+    "environment": {
+      "set": {
+        "OPENSSL_ia32cap": ":~0x20000000"
+      }
+    },
+    "dllOverrides": {
+      "d3dx9_43": "native,builtin"
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "preferBorderlessFullscreen": true
+    }
+  }
+}

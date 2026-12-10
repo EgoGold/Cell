@@ -26,9 +26,13 @@ public struct EngineCheck: Codable, Hashable, Sendable {
     /// Direct3D 10/11 games can run with this pair.
     public var runsDirect3D11: Bool { direct3D11 && drawsFrames }
 
-    /// A missing/partial report cannot establish that a renderer is unusable.
+    /// A probe is conclusive if it drew D3D11, reached "done", or started ("probe 1") and then exited
+    /// non-zero at a graphics step (e.g. crashing in DXGI factory or swapchain creation).
+    /// Empty output or timeouts before reaching "probe" remain inconclusive.
     public var isConclusive: Bool {
-        runsDirect3D11 || output.split(whereSeparator: \.isNewline).contains { $0 == "done" }
+        let lines = output.split(whereSeparator: \.isNewline)
+        if runsDirect3D11 || lines.contains(where: { $0 == "done" }) { return true }
+        return stoppedAt != nil && exitCode != nil && exitCode != 0 && lines.contains(where: { $0.hasPrefix("probe ") })
     }
 
     /// One line for the Engines page and logs.

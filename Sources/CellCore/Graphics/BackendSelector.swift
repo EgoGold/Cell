@@ -81,7 +81,8 @@ public enum BackendSelector {
         var candidates = policy.filter { backend in
             guard let info = support[backend] else { return false }
             if is32Bit && !info.supports32Bit && backend != .wined3d { return false }
-            if backend == .wined3d && (has11 || has12) && !legacy && !info.coversModernDirect3D { return false }
+            if backend == .wined3d && (has11 || has12) && !legacy && !info.coversModernDirect3D
+                && !fixes.preferBackends.contains(.wined3d) { return false }
             return true
         }
         let eligible = Set(candidates)
@@ -138,7 +139,13 @@ public enum BackendSelector {
         let chosen = candidates[0]
         var extra: [String] = []
         // Steer engines that can choose their renderer towards the one the backend handles best.
-        if engine == .unity && chosen != .d3dmetal && (has11 || has12) { extra.append("-force-d3d11") }
+        // Unity 6 (6000.x) defaults to Direct3D 12 and tries to load DirectML under D3DMetal; keep it on Direct3D 11.
+        // Skip -force-d3d11 when a plugin explicitly requests WineD3D (e.g. Direct3D 9 Unity games).
+        let unityMajor = analysis?.engineVersion.flatMap { LooseVersion($0).components.first }
+        if engine == .unity && (has11 || has12) && !(chosen == .wined3d && fixes.preferBackends.contains(.wined3d))
+            && (chosen != .d3dmetal || (unityMajor ?? 0) >= 6000) {
+            extra.append("-force-d3d11")
+        }
         if engine == .unreal && has12 && has11 && chosen != .d3dmetal { extra.append("-dx11") }
 
         // Explain the choice in terms of the backend actually chosen.

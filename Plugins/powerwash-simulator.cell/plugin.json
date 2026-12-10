@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.powerwash-simulator",
+  "name": "PowerWash Simulator",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs PowerWash Simulator on Wine 11 + DXMT with confinement cursor capture and forced mouse warp so first-person camera movement works smoothly.",
+  "useWhen": "The camera cannot rotate or mouse capture breaks after switching windows.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1290000" },
+      { "executable": "PowerWashSimulator.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true
+    }
+  }
+}

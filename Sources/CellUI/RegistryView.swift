@@ -113,7 +113,7 @@ struct RegistryView: View {
     private func apply(_ edit: RegistryEdit) {
         guard let runtime = model.runtime(for: container) else { return }
         let target = container
-        model.perform("Updating registry") { _ in
+        model.perform("Updating registry", destination: .container(target.id)) { _ in
             try await WineCommands.applyRegistry([edit], container: target, runtime: runtime)
             _ = try? await WineCommands.waitForServer(container: target, runtime: runtime, timeout: 15)
             await load()

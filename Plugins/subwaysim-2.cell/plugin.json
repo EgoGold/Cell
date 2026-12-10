@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.subwaysim-2",
+  "name": "SubwaySim 2",
+  "version": "1.3.0",
+  "author": "Cell",
+  "summary": "Uses Direct3D 12 where available or Direct3D 11 on the running Steam session.",
+  "useWhen": "SubwaySim 2 renders a blank screen, stutters, or runs at very low FPS.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "2707070" },
+      { "executable": "SubwaySim2*.exe" }
+    ]
+  },
+  "fixes": {
+    "graphics": {
+      "prefer": ["d3dmetal", "dxvk"],
+      "avoid": ["dxmt"],
+      "retryOnUpdate": true
+    },
+    "steam": {
+      "keepRunningClient": true
+    },
+    "environment": {
+      "set": {
+        "CELL_UNREAL_RHI": "dx12",
+        "ROSETTA_ADVERTISE_AVX": "1"
+      }
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true
+    }
+  }
+}

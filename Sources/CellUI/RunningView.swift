@@ -1,7 +1,7 @@
 import SwiftUI
 import CellCore
 
-/// Everything running right now: apps in every translation layer and virtual machines, with ways to stop them.
+/// Everything running right now: apps in every compatibility layer and virtual machines, with ways to stop them.
 struct RunningView: View {
     @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -10,7 +10,7 @@ struct RunningView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
                 Text("Usage").font(.largeTitle.weight(.bold))
-                Text("See what’s running and clean temporary files from your translation layers.")
+                Text("See what’s running and clean temporary files from your compatibility layers.")
                     .foregroundStyle(.secondary)
 
                 let layers = model.visibleContainers.filter { container in
@@ -68,6 +68,8 @@ struct RunningView: View {
                 ForEach(model.visibleContainers.filter { $0.platform == .windows }) { container in
                     ContainerCleanupCard(model: model, container: container, showContainerName: true)
                 }
+
+                MemoryAnalyzerCard(model: model)
 
                 ForEach(machines) { machine in
                     SectionCard(machine.name, systemImage: machine.guest.symbol) {

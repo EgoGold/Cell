@@ -54,10 +54,15 @@ public struct RootView: View {
         } message: { _ in
             Text("All programs, games and saves inside this container are deleted permanently. This can't be undone.")
         }
-        .confirmationDialog("Uninstall “\(model.pendingUninstall?.name ?? "")”?",
+        .confirmationDialog({
+            let removeOnly = model.pendingUninstall.map { model.uninstallPlan(for: $0).method == .removeEntry } ?? false
+            let name = model.pendingUninstall?.name ?? ""
+            return removeOnly ? "Remove “\(name)”?" : "Uninstall “\(name)”?"
+        }(),
                             isPresented: Binding(get: { model.pendingUninstall != nil }, set: { if !$0 { model.pendingUninstall = nil } }),
                             presenting: model.pendingUninstall) { app in
-            Button("Uninstall", role: .destructive) { model.uninstall(app) }
+            let removeOnly = model.uninstallPlan(for: app).method == .removeEntry
+            Button(removeOnly ? "Remove" : "Uninstall", role: .destructive) { model.uninstall(app) }
         } message: { app in
             Text(model.uninstallPlan(for: app).explanation)
         }
@@ -68,7 +73,7 @@ public struct RootView: View {
                 if let container = model.container(app.containerID) { model.installDotNet(in: container, thenStart: app) }
             }
         } message: { _ in
-            Text("Wine's built-in .NET (Wine Mono) lacks something this program uses. Microsoft's .NET Framework 4.8 replaces it in this translation layer (download about 110 MB, a few minutes to install).")
+            Text("Wine's built-in .NET (Wine Mono) lacks something this program uses. Microsoft's .NET Framework 4.8 replaces it in this compatibility layer (download about 110 MB, a few minutes to install).")
         }
         .alert(item: $model.errorMessage) { error in
             Alert(title: Text(error.title), message: Text(error.message), dismissButton: .default(Text("OK")))
@@ -131,7 +136,7 @@ struct SidebarView: View {
                     .badge(model.runningCount)
                     .tag(SidebarItem.running)
             }
-            Section("Translation Layer") {
+            Section("Compatibility Layer") {
                 ForEach(model.visibleContainers) { container in
                     ContainerSidebarRow(model: model, container: container)
                         .tag(SidebarItem.container(container.id))
@@ -224,27 +229,24 @@ struct ActivityFooter: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(model.activities) { activity in
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            if activity.failure != nil {
-                                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            } else if activity.finished {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                        HStack(alignment: .top, spacing: 6) {
+                            if let destination = activity.destination {
+                                Button {
+                                    if destination == .home { model.libraryPath = NavigationPath() }
+                                    model.selection = destination
+                                } label: {
+                                    activityRowBody(activity)
+                                }
+                                .buttonStyle(.plain)
+                                .contentShape(Rectangle())
                             } else {
-                                ProgressView().controlSize(.mini)
+                                activityRowBody(activity)
                             }
-                            Text(activity.title).font(.caption.weight(.medium)).lineLimit(1)
-                            Spacer(minLength: 0)
                             if let stop = activity.stop, !activity.finished {
                                 Button(action: stop) { Image(systemName: "xmark.circle.fill") }
                                     .buttonStyle(.plain).foregroundStyle(.secondary)
                                     .help("Stop")
                             }
-                        }
-                        if !activity.detail.isEmpty && !activity.finished {
-                            Text(activity.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                        }
-                        if let progress = activity.progress, !activity.finished {
-                            ProgressView(value: progress).controlSize(.small)
                         }
                     }
                 }
@@ -253,6 +255,30 @@ struct ActivityFooter: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
             .padding(10)
         }
+    }
+
+    @ViewBuilder
+    private func activityRowBody(_ activity: Activity) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                if activity.failure != nil {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                } else if activity.finished {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                } else {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(activity.title).font(.caption.weight(.medium)).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            if !activity.detail.isEmpty && !activity.finished {
+                Text(activity.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if let progress = activity.progress, !activity.finished {
+                ProgressView(value: progress).controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -281,8 +307,8 @@ struct NewContainerSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("New Translation Layer").font(.title2.weight(.semibold))
-            Text("A translation layer runs apps made for another system directly on your Mac, with no emulator. Most people only need the default Windows layer: it picks the right graphics engine for every game automatically. Make another one to keep an app completely separate.")
+            Text("New Compatibility Layer").font(.title2.weight(.semibold))
+            Text("A compatibility layer runs apps made for another system directly on your Mac, with no emulator. Most people only need the default Windows layer: it picks the right graphics engine for every game automatically. Make another one to keep an app completely separate.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Form {
                 TextField("Name", text: $name, prompt: Text("My Games"))
@@ -293,7 +319,7 @@ struct NewContainerSheet: View {
                 if platform == .windows {
                     Picker("Wine engine", selection: $runtimeID) {
                         Text("Recommended").tag(String?.none)
-                        ForEach(model.runtimes) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
+                        ForEach(model.runtimes.filter { $0.isAvailable(in: nil) }) { runtime in Text(runtime.name).tag(Optional(runtime.id)) }
                     }
                 }
             }

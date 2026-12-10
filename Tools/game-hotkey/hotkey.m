@@ -11,7 +11,10 @@ static uint64_t birth_seconds, birth_microseconds;
 static NSString *requests;
 static EventHotKeyRef hotkey;
 static dispatch_source_t lifetime, timer;
-static id activation_observer;
+static id activation_observer, space_observer;
+static dispatch_source_t termination;
+static BOOL pause_in_background, was_in_front, paused;
+static NSTimeInterval background_since, space_changed;
 
 static BOOL same_process(void) {
     struct proc_bsdinfo info = {0};
@@ -20,11 +23,65 @@ static BOOL same_process(void) {
 }
 
 static BOOL game_in_front(void) {
-    return NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == game_pid;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (front.processIdentifier == game_pid) return YES;
+    // Allow Wine helpers during fullscreen startup, but leave unrelated foreground apps alone.
+    NSString *name = front.localizedName.lowercaseString;
+    BOOL finder = [front.bundleIdentifier isEqualToString:@"com.apple.finder"];
+    if (!finder && front && front.activationPolicy == NSApplicationActivationPolicyRegular
+        && ![name isEqualToString:@"steam"] && ![name hasPrefix:@"wine"]) return NO;
+    // Require the top substantial window to belong to this exact game in that case.
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    for (NSDictionary *window in windows) {
+        BOOL owned = [window[(id)kCGWindowOwnerPID] intValue] == game_pid;
+        // Wine can raise fullscreen windows above the normal window layer.
+        if (!owned && [window[(id)kCGWindowLayer] intValue] != 0) continue;
+        CGRect bounds;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(id)kCGWindowBounds], &bounds)
+            || bounds.size.width < 80 || bounds.size.height < 40) continue;
+        // Finder can retain activation while Wine owns the entire visible display.
+        // Only claim its shortcut when the foremost game window covers that display.
+        if (finder && owned) {
+            CGDirectDisplayID display;
+            uint32_t count = 0;
+            return CGGetDisplaysWithPoint(CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds)),
+                                          1, &display, &count) == kCGErrorSuccess && count == 1
+                && CGRectContainsRect(bounds, CGDisplayBounds(display));
+        }
+        return owned;
+    }
+    return NO;
 }
 
 static void unregister_shortcut(void) {
     if (hotkey) { UnregisterEventHotKey(hotkey); hotkey = NULL; }
+}
+
+static void resume_game(void) {
+    if (!paused) return;
+    if (same_process() && kill(game_pid, SIGCONT) == 0)
+        fprintf(stderr, "Cell: resumed game PID %d\n", game_pid);
+    paused = NO;
+}
+
+static void update_pause(BOOL in_front) {
+    if (!pause_in_background) return;
+    if (in_front) {
+        was_in_front = YES;
+        background_since = 0;
+        resume_game();
+        return;
+    }
+    if (!was_in_front || paused) return;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!background_since) background_since = now;
+    // Let Wine release its key window, modifier keys and cursor before suspending it.
+    if (now - background_since < 0.9 || now - space_changed < 2.0 || game_in_front()) return;
+    if (same_process() && kill(game_pid, SIGSTOP) == 0) {
+        paused = YES;
+        fprintf(stderr, "Cell: paused background game PID %d\n", game_pid);
+    }
 }
 
 static OSStatus pressed(EventHandlerCallRef next, EventRef event, void *context) {
@@ -45,7 +102,9 @@ static OSStatus pressed(EventHandlerCallRef next, EventRef event, void *context)
 
 static void update_shortcut(void) {
     if (!same_process()) { unregister_shortcut(); exit(0); }
-    if (!game_in_front()) { unregister_shortcut(); return; }
+    BOOL in_front = game_in_front();
+    update_pause(in_front);
+    if (!in_front) { unregister_shortcut(); return; }
     if (hotkey) return;
     EventHotKeyID identifier = {0x43454c4c, 1};
     OSStatus status = RegisterEventHotKey(kVK_ANSI_Q, cmdKey, identifier, GetApplicationEventTarget(), 0, &hotkey);
@@ -54,7 +113,8 @@ static void update_shortcut(void) {
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
-        if (argc != 3 || (game_pid = (pid_t)strtol(argv[1], NULL, 10)) <= 1) return 2;
+        if ((argc != 3 && argc != 4) || (game_pid = (pid_t)strtol(argv[1], NULL, 10)) <= 1) return 2;
+        pause_in_background = argc == 4 && !strcmp(argv[3], "1");
         struct proc_bsdinfo info = {0};
         if (proc_pidinfo(game_pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
         birth_seconds = info.pbi_start_tvsec; birth_microseconds = info.pbi_start_tvusec;
@@ -66,6 +126,22 @@ int main(int argc, const char **argv) {
         activation_observer = [NSWorkspace.sharedWorkspace.notificationCenter
             addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil queue:NSOperationQueue.mainQueue
             usingBlock:^(NSNotification *note) { (void)note; update_shortcut(); }];
+        if (pause_in_background) {
+            atexit(resume_game);
+            signal(SIGTERM, SIG_IGN);
+            termination = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+            dispatch_source_set_event_handler(termination, ^{ exit(0); });
+            dispatch_resume(termination);
+            space_observer = [NSWorkspace.sharedWorkspace.notificationCenter
+                addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    // macOS can change Spaces before it can deliver activation to the game's Cocoa event loop.
+                    space_changed = NSProcessInfo.processInfo.systemUptime;
+                    resume_game();
+                    update_shortcut();
+                }];
+        }
         lifetime = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, game_pid, DISPATCH_PROC_EXIT, dispatch_get_main_queue());
         if (lifetime) {
             dispatch_source_set_event_handler(lifetime, ^{ unregister_shortcut(); exit(0); });

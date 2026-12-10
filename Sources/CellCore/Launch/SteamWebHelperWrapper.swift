@@ -17,7 +17,56 @@ public enum SteamWebHelperWrapper {
     public static let helperName = "steamwebhelper.exe"
     public static let realName = "steamwebhelper_real.exe"
     /// Chromium switches the launcher adds unless `CELL_WEBHELPER_FLAGS` says otherwise.
-    public static let defaultFlags = "--in-process-gpu --disable-gpu"
+    /// Never add `--disable-features=...` here: Steam already passes its own `--disable-features=...`
+    /// list (including `SpareRendererForSitePerProcess` and `WinRetrieveSuggestionsOnlyOnDemand`), and a
+    /// second `--disable-features` switch overwrites Steam's list and breaks CEF frame rendering.
+    public static let defaultFlags = "--in-process-gpu --use-gl=angle --use-angle=d3d11 --disable-direct-composition --ignore-gpu-blocklist --ui-disable-partial-swap"
+    public static let softwareFlags = "--in-process-gpu --disable-gpu"
+
+    static func flags(existing: String?, settings: ContainerSettings, vsync: Bool, hardwareAcceleration: Bool = true) -> String {
+        let custom = existing?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let base = custom.isEmpty ? (hardwareAcceleration ? defaultFlags : softwareFlags) : custom
+        var arguments = [base]
+        if !settings.steamSmoothScrolling { arguments.append("--disable-smooth-scrolling") }
+        if !vsync && hardwareAcceleration { arguments.append("--disable-gpu-vsync") }
+        return arguments.joined(separator: " ")
+    }
+
+    /// Use the active tunnel's loopback HTTP proxy for Store traffic. Chromium can fall
+    /// back to its normal route if the proxy is unavailable or uses a different port.
+    static func storeProxyArgument(vpnBundleIDs: [String], flags: String, manualHosts: Set<String>) -> String? {
+        guard vpnBundleIDs.contains("com.liguangming.Shadowrocket"),
+              !flags.split(whereSeparator: \.isWhitespace).contains(where: {
+                  $0.hasPrefix("--proxy-") || $0 == "--no-proxy-server"
+              }) else { return nil }
+        // Manual rewrites are authoritative, including for Store assets.
+        let exclusions = manualHosts.sorted().map { "host === \"\($0)\"" }.joined(separator: " || ")
+        let manualRule = exclusions.isEmpty ? "" : "if (\(exclusions)) return \"DIRECT\";"
+        let script = """
+        function FindProxyForURL(url, host) {
+            \(manualRule)
+            if (host === "store.steampowered.com" || dnsDomainIs(host, ".steamstatic.com") ||
+                dnsDomainIs(host, ".st.dl.eccdnx.com") || host === "shared.cdn.queniuqe.com") {
+                var address = dnsResolve(host);
+                if (address && !isInNet(address, "198.18.0.0", "255.254.0.0"))
+                    return "DIRECT; SOCKS5 127.0.0.1:1082; PROXY 127.0.0.1:1082";
+                return "SOCKS5 127.0.0.1:1082; DIRECT; PROXY 127.0.0.1:1082";
+            }
+            return "DIRECT";
+        }
+        """
+        let argument = "--proxy-pac-url=data:application/x-ns-proxy-autoconfig;base64," + Data(script.utf8).base64EncodedString()
+        return flags.utf16.count + argument.utf16.count < 4095 ? argument : nil
+    }
+
+    /// Disables system/VPN proxy fallback completely so Chromium uses direct rewritten host IPs only.
+    public static func noProxyArgument(flags: String) -> String? {
+        guard !flags.split(whereSeparator: \.isWhitespace).contains(where: {
+            $0.hasPrefix("--proxy-") || $0 == "--no-proxy-server"
+        }) else { return nil }
+        let argument = "--no-proxy-server"
+        return flags.utf16.count + 1 + argument.utf16.count < 4095 ? argument : nil
+    }
 
     static let image: Data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) ?? Data()
 

@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.app.rockstar-games-launcher",
+  "name": "Rockstar Games Launcher",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Rockstar Games Launcher on a compatible Wine engine with DXVK for Direct2D/Direct3D 10 initialization.",
+  "useWhen": "Rockstar Games Launcher fails to initialize or shows blank installer text.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "executable": "LauncherPatcher.exe", "pathContains": "Rockstar Games" },
+      { "executable": "Launcher.exe", "pathContains": "Rockstar Games" },
+      { "executable": "Rockstar-Games-Launcher.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": { "prefer": ["crossover"] },
+    "wine": { "requiresSystemText": true }
+  }
+}

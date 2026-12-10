@@ -25,10 +25,39 @@ public enum GameDisplayFixer {
         return size.width >= 640 && size.height >= 480 ? size : nil
     }
 
+    // Exclusive SDL modes can retain a virtual resolution after macOS changes scale.
+    static func transportDesktop(_ text: String, size: Size) -> String? {
+        let mode = #"(?m)^(\h*screenMode\h*=\h*)"(FULLSCREEN|BORDERLESS)"(\h*,\h*\r?)$"#
+        guard text.range(of: mode, options: .regularExpression) != nil else { return nil }
+        var updated = text.replacingOccurrences(of: mode, with: #"$1"WINDOWED"$3"#, options: .regularExpression)
+        updated = updated.replacingOccurrences(of: #"(?m)^(\h*windowSize\h*=\h*)\{[^\r\n]+\}(\h*,\h*\r?)$"#,
+            with: "$1{ \(size.width), \(size.height), }$2", options: .regularExpression)
+        return updated == text ? nil : updated
+    }
+
+    /// Its automatic borderless size can make SDL draw a viewport larger than Wine's window.
+    /// Migrate that combination and any unsized window left by the mode switch. Explicit sizes stay editable in-game.
+    static func fixTransportFeverDisplay(_ text: String, size: Size) -> String? {
+        let automaticSize = #"(?m)^\h*windowSize\h*=\h*\{\h*0\h*,\h*0\h*,?\h*\}\h*,\h*\r?$"#
+        let explicitMode = #"(?m)^(\h*screenMode\h*=\h*)"(BORDERLESS|WINDOWED)"(\h*,\h*\r?)$"#
+        guard text.range(of: automaticSize, options: .regularExpression) != nil,
+              let mode = text.range(of: explicitMode, options: .regularExpression) else { return nil }
+        let autoFullscreen = #"(?m)^\h*fullscreenSize\h*=\h*\{\h*0\h*,\h*0\h*,?\h*\}\h*,\h*\r?$"#
+        if text[mode].contains("\"BORDERLESS\""), text.range(of: autoFullscreen, options: .regularExpression) == nil {
+            return nil
+        }
+        var updated = text.replacingOccurrences(of: explicitMode, with: #"$1"WINDOWED"$3"#, options: .regularExpression)
+        updated = updated.replacingOccurrences(of: #"(?m)^(\h*windowSize\h*=\h*)\{[^\r\n]+\}(\h*,\h*\r?)$"#,
+            with: "$1{ \(size.width), \(size.height), }$2", options: .regularExpression)
+        updated = updated.replacingOccurrences(of: #"(?m)^(\h*uiAutoScaling\h*=\h*)true(\h*,\h*\r?)$"#,
+            with: "$1false$2", options: .regularExpression)
+        return updated
+    }
+
     // MARK: Unreal Engine
 
     /// `GameUserSettings.ini` of every Unreal game in the container
-    /// (`%LOCALAPPDATA%\<Project>\Saved\Config\Windows*\GameUserSettings.ini`), keyed by project name.
+    /// Searches AppData/Local, Documents/My Games, and game folders, keyed by project name.
     public static func unrealSettingsFiles(in container: Container) -> [(project: String, file: URL)] {
         let fm = FileManager.default
         let users = container.driveC.appendingPathComponent("users", isDirectory: true)
@@ -56,13 +85,10 @@ public enum GameDisplayFixer {
             }
         }
         for user in (try? fm.contentsOfDirectory(at: users, includingPropertiesForKeys: nil)) ?? [] {
-            let local = user.appendingPathComponent("AppData/Local", isDirectory: true)
-            for project in (try? fm.contentsOfDirectory(at: local, includingPropertiesForKeys: nil)) ?? [] {
-                let config = project.appendingPathComponent("Saved/Config", isDirectory: true)
-                guard let platforms = try? fm.contentsOfDirectory(at: config, includingPropertiesForKeys: nil) else { continue }
-                for platform in platforms where platform.lastPathComponent.hasPrefix("Windows") || platform.lastPathComponent.hasPrefix("WinGDK") {
-                    let file = platform.appendingPathComponent("GameUserSettings.ini")
-                    if fm.fileExists(atPath: file.path) { result.append((project.lastPathComponent, file)) }
+            for path in ["AppData/Local", "Documents/My Games"] {
+                let root = user.appendingPathComponent(path, isDirectory: true)
+                for project in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+                    addPlatforms(of: project)
                 }
             }
         }
@@ -80,49 +106,79 @@ public enum GameDisplayFixer {
     /// Returns the fixed settings text, or nil when nothing needs to change.
     static func fixUnreal(_ text: String, size: Size) -> String? {
         var lines = text.components(separatedBy: "\n")
+        let engineSettings = "[/Script/Engine.GameUserSettings]"
+        let groups = "[ScalabilityGroups]"
         var section = ""
-        var values: [String: (index: Int, value: String)] = [:]
+        var primarySection: String?
+        var settingsEnd: Int?
+        var settings: [String: (index: Int, value: String)] = [:]
+        var resolutionQuality: (index: Int, value: String)?
         for (index, raw) in lines.enumerated() {
             let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
-            if line.hasPrefix("[") { section = line; continue }
+            if line.hasPrefix("[") {
+                section = line
+                // Prefer a game's settings subclass, even when the engine section follows it.
+                if section.hasSuffix("GameUserSettings]"),
+                   primarySection == nil || primarySection == engineSettings || section != engineSettings {
+                    primarySection = section
+                    settingsEnd = index + 1
+                    settings.removeAll()
+                }
+                continue
+            }
+            if section == primarySection, !line.trimmingCharacters(in: .whitespaces).isEmpty {
+                settingsEnd = index + 1
+            }
             guard let equals = line.firstIndex(of: "=") else { continue }
             let key = String(line[..<equals]).trimmingCharacters(in: .whitespaces)
             let value = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
-            // Games may keep these in a subclass of Unreal's settings (Little Nightmares: TarGameUserSettings).
-            if section.hasSuffix("GameUserSettings]") {
-                values["[/Script/Engine.GameUserSettings]\(key)"] = (index, value)
-            } else if section == "[ScalabilityGroups]" {
-                values["\(section)\(key)"] = (index, value)
+            if section == primarySection {
+                settings[key] = (index, value)
+            } else if section == groups, key == "sg.ResolutionQuality" {
+                resolutionQuality = (index, value)
             }
         }
         var changed = false
-        func set(_ section: String, _ key: String, _ value: String) {
-            guard let entry = values["\(section)\(key)"], entry.value != value else { return }
+        var missing: [String] = []
+        func set(_ entry: (index: Int, value: String)?, _ key: String, _ value: String) {
+            guard let entry, entry.value != value else { return }
             let suffix = lines[entry.index].hasSuffix("\r") ? "\r" : ""
             lines[entry.index] = "\(key)=\(value)\(suffix)"
             changed = true
         }
-        let settings = "[/Script/Engine.GameUserSettings]"
+        func setSetting(_ key: String, _ value: String) {
+            if let entry = settings[key] { set(entry, key, value) }
+            else { missing.append("\(key)=\(value)") }
+        }
         // 0 = exclusive fullscreen, 1 = borderless fullscreen, 2 = windowed.
-        let mode = values["\(settings)FullscreenMode"].flatMap { Int($0.value) }
+        let mode = settings["FullscreenMode"].flatMap { Int($0.value) }
         guard mode != 2 else { return nil }
-        for key in ["FullscreenMode", "LastConfirmedFullscreenMode", "PreferredFullscreenMode"] {
-            if values["\(settings)\(key)"]?.value == "0" { set(settings, key, "1") }
+        for key in ["FullscreenMode", "LastConfirmedFullscreenMode", "PreferredFullscreenMode"]
+            where settings[key] == nil || settings[key]?.value == "0" {
+            setSetting(key, "1")
+        }
+        for (key, value) in [("ResolutionSizeX", size.width), ("ResolutionSizeY", size.height),
+                             ("LastUserConfirmedResolutionSizeX", size.width), ("LastUserConfirmedResolutionSizeY", size.height)] {
+            setSetting(key, String(value))
         }
         // The "desired" size is a fallback Unreal uses when a display mode is reset; keep it on the same pixels.
-        for (key, value) in [("ResolutionSizeX", size.width), ("ResolutionSizeY", size.height),
-                             ("LastUserConfirmedResolutionSizeX", size.width), ("LastUserConfirmedResolutionSizeY", size.height),
-                             ("DesiredScreenWidth", size.width), ("DesiredScreenHeight", size.height),
+        for (key, value) in [("DesiredScreenWidth", size.width), ("DesiredScreenHeight", size.height),
                              ("LastUserConfirmedDesiredScreenWidth", size.width), ("LastUserConfirmedDesiredScreenHeight", size.height)] {
-            set(settings, key, String(value))
+            set(settings[key], key, String(value))
         }
-        let groups = "[ScalabilityGroups]"
-        if let quality = values["\(groups)sg.ResolutionQuality"].flatMap({ Double($0.value) }) {
-            if quality < 100 { set(groups, "sg.ResolutionQuality", "100.000000") }
-        } else if values["\(settings)ResolutionSizeX"] != nil {
+        let quality = resolutionQuality.flatMap { Double($0.value) }
+        if let quality, quality < 100 { set(resolutionQuality, "sg.ResolutionQuality", "100.000000") }
+        let crlf = lines.contains { $0.hasSuffix("\r") } ? "\r" : ""
+        if let settingsEnd, !missing.isEmpty {
+            if settingsEnd == lines.count, !crlf.isEmpty, !lines[settingsEnd - 1].hasSuffix(crlf) {
+                lines[settingsEnd - 1] += crlf
+            }
+            lines.insert(contentsOf: missing.map { $0 + crlf }, at: settingsEnd)
+            changed = true
+        }
+        if quality == nil, settingsEnd != nil {
             // Never saved: the 3D resolution then comes from the game's defaults or a quality preset, often below
             // 100%. Write 100% next to the saved quality groups (or in a new group).
-            let crlf = lines.contains { $0.hasSuffix("\r") } ? "\r" : ""
             if let header = lines.firstIndex(where: { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\r")) == groups }) {
                 var end = header + 1
                 while end < lines.count, !lines[end].hasPrefix("["), !lines[end].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { end += 1 }

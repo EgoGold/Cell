@@ -65,6 +65,10 @@ public final class Launcher: @unchecked Sendable {
     private static let steamProcesses: Set<String> = [
         "steam.exe", "steamwebhelper.exe", "steamwebhelper_real.exe", "steamservice.exe", "gameoverlayui.exe", "gameoverlayui64.exe"
     ]
+    private static let engineSwitchBackgroundProcesses: Set<String> = [
+        "eabackgroundservice.exe", "microsoftedgeupdate.exe", "microsoftedgeupdatecore.exe",
+        "microsoftedgeupdatebroker.exe", "microsoftedgeupdateondemand.exe", "cell-webview-bridge.exe", "cell-game-hotkey.exe"
+    ]
 
     init(services: CellServices) { self.services = services }
 
@@ -78,6 +82,12 @@ public final class Launcher: @unchecked Sendable {
                        status: StatusHandler? = nil, onExit: ExitHandler? = nil) async throws -> RunningSession {
         guard var app = services.library.app(id: appID) else { throw LaunchError.missingExecutable("app") }
         guard let container = services.library.container(id: app.containerID) else { throw LaunchError.containerMissing }
+        if let exe = AppAnalyzer.executable(for: app, in: container),
+           WebView2.isUsed(by: exe), !WebView2.isReady(in: container) {
+            try? await services.installWebView2(in: container, status: status)
+        }
+        let reservation = try await reserveLaunch(in: container)
+        defer { close(reservation) }
         if AppAnalyzer.needsRefresh(app, in: container), let refreshed = try services.refreshAnalysis(for: app) { app = refreshed }
         if container.runtimeID == nil, let recommended = services.runtimes.recommendedRuntime {
             var updated = container
@@ -85,6 +95,7 @@ public final class Launcher: @unchecked Sendable {
             try services.library.save(updated)
         }
         let current = services.library.container(id: app.containerID) ?? container
+        try await HorizonCompatibility.prepareDependencies(for: app, in: current, services: services, status: status)
         if app.kind == .steamClient || app.kind == .steamGame { learnFromSteamGameLog(container: current) }
         updateDockNames(for: current)
         learnFromGameLog(app, container: current)
@@ -115,33 +126,81 @@ public final class Launcher: @unchecked Sendable {
             || LooseVersion(plan.runtime.version) < LooseVersion(minimum) {
             throw LaunchError.unsupported(plan.app.name, "This Steam launch needs its Cell compatibility profile and Wine \(minimum) or newer. Open the game in the current Cell build to check its engine.")
         }
+        if forcedBackend == nil, !SteamGameDXVK.isPrepared,
+           SteamGameDXVK.selected(for: plan.app, fixes: plan.fixes, backend: plan.decision.backend, runtime: plan.runtime) {
+            try await SteamGameDXVK.prepare(runtimes: services.runtimes.runtimes, status: status)
+            plan = try services.planner.plan(app: plan.app, container: plan.container, forcedRuntime: forcedRuntime,
+                                             throughSteam: throughSteam)
+        }
+        if forcedBackend == nil, !RockstarLauncherDXVK.isPrepared,
+           RockstarLauncherDXVK.applies(to: plan.app, fixes: plan.fixes)
+            || RockstarLauncherDXVK.isNeeded(in: plan.container, apps: services.library.apps(in: plan.container.id)) {
+            try await RockstarLauncherDXVK.prepare(runtimes: services.runtimes.runtimes, status: status)
+            if RockstarLauncherDXVK.applies(to: plan.app, fixes: plan.fixes) {
+                plan = try services.planner.plan(app: plan.app, container: plan.container, forcedRuntime: forcedRuntime,
+                                                 throughSteam: throughSteam)
+            }
+        }
         try await prepare(plan, status: status)
+        if plan.requiresSignedInSteamSession { try await prepareSignedInSteamSession(for: plan, status: status) }
         let session = try await start(plan, attempt: attempt, status: status)
         watch(session, status: status, onExit: onExit)
         // A Steam game started on its own: Steam comes up quietly behind it when the game talks to Steam (achievements,
         // friends, cloud saves, online play).
-        if plan.kind == .direct, plan.app.kind == .steamGame, !steamRuns(in: plan.container),
+        if plan.kind == .direct, plan.app.kind == .steamGame, !plan.requiresSignedInSteamSession, !steamRuns(in: plan.container),
            let directory = plan.workingDirectory as URL?, SteamIntegration.usesSteamworks(directory) {
             session.startedSteam = true
-            Task { await self.startSteamQuietly(in: plan.container) }
+            Task { await self.startSteamQuietly(in: plan.container, status: status) }
         }
         return session
     }
 
-    func steamRuns(in container: Container) -> Bool {
+    public func steamRuns(in container: Container) -> Bool {
         WineProcessScanner.scan(containers: [container]).contains { $0.executableName == "steam.exe" }
     }
 
+    /// The game uses Steam's account and license even when Cell starts its executable with a separate graphics environment.
+    private func prepareSignedInSteamSession(for plan: LaunchPlan, status: StatusHandler?) async throws {
+        if !steamRuns(in: plan.container) {
+            let steam = services.library.apps(in: plan.container.id).first { $0.kind == .steamClient }
+                ?? AppEntry(containerID: plan.container.id, name: "Steam", kind: .steamClient, source: .startMenu)
+            let steamPlan = try services.planner.plan(app: steam, container: plan.container, forcedRuntime: plan.runtime.id)
+            let session = try await start(steamPlan, status: status)
+            watch(session, status: nil, onExit: nil)
+        }
+        let deadline = Date().addingTimeInterval(90)
+        while Date() < deadline {
+            let result = try? await WineCommands.run(["reg", "query", "HKCU\\Software\\Valve\\Steam\\ActiveProcess", "/v", "ActiveUser"],
+                                                     container: plan.container, runtime: plan.runtime, timeout: 5)
+            if let value = result?.stdout.split(whereSeparator: \.isWhitespace).last, value.hasPrefix("0x"),
+               let account = UInt32(value.dropFirst(2), radix: 16), account != 0, steamRuns(in: plan.container),
+               plan.fixes.requireSignedInSteamClient != true || SteamIntegration.hasActiveLogin(in: plan.container) {
+                return
+            }
+            status?("Waiting for the Steam account to sign in…")
+            try await Task.sleep(for: .seconds(2))
+        }
+        throw LaunchError.unsupported(plan.app.name, "Steam is waiting for sign-in. Sign in to Steam and reopen \(plan.app.name).")
+    }
+
     /// Starts Steam without its window (as it does when Windows starts) for a game that runs without it.
-    func startSteamQuietly(in container: Container) async {
+    func startSteamQuietly(in container: Container, status: StatusHandler? = nil) async {
         guard let steam = services.library.apps(in: container.id).first(where: { $0.kind == .steamClient }),
               let current = services.library.container(id: container.id) else { return }
         do {
+            let reservation = try await reserveLaunch(in: current)
+            defer { close(reservation) }
+            guard !steamRuns(in: current) else { return }
             var plan = try services.planner.plan(app: steam, container: current)
             // Only beside the game, on the Wine engine it runs on (two engines can't share a layer).
             guard plan.runtime.id == services.library.state(for: current).activeRuntimeID else { return }
             if plan.arguments.count > 0, !plan.arguments.contains("-silent") { plan.arguments.insert("-silent", at: 1) }
-            let session = try await start(plan, status: nil)
+            let session = try await start(plan) { message in
+                if message.hasPrefix("Scanning fastest Steam hosts") || message.hasPrefix("Applied ")
+                    || message.hasPrefix("Couldn’t apply Steam host IPs") {
+                    status?(message)
+                }
+            }
             watch(session, status: nil, onExit: nil)
         } catch {}
     }
@@ -174,19 +233,31 @@ public final class Launcher: @unchecked Sendable {
     @discardableResult
     public func initializeIfNeeded(_ original: Container, runtime: WineRuntime, status: StatusHandler? = nil) async throws -> Container {
         var container = original
-        if !container.isInitialized {
+        let wasInitialized = container.isInitialized
+        guard !wasInitialized || container.initializedRuntimeID != runtime.id else { return container }
+        if !wasInitialized {
             status?("Setting up Windows in “\(container.name)” (first launch takes a minute)…")
             try await WineCommands.initializePrefix(container: container, runtime: runtime)
-            container.initializedRuntimeID = runtime.id
             container.appliedConfigHash = nil
-            try services.library.save(container)
-        } else if container.initializedRuntimeID != runtime.id {
-            status?("Updating “\(container.name)” for \(runtime.shortName)…")
-            try await WineCommands.updatePrefix(container: container, runtime: runtime)
-            container.initializedRuntimeID = runtime.id
-            container.appliedConfigHash = nil
-            try services.library.save(container)
+        } else {
+            let state = services.library.state(for: container)
+            var known = Set(state.initializedRuntimeIDs)
+            if let previous = container.initializedRuntimeID { known.insert(previous) }
+            if !known.contains(runtime.id) {
+                status?("Switching engine…")
+                try await WineCommands.updatePrefix(container: container, runtime: runtime)
+                container.appliedConfigHash = nil
+            }
         }
+        var state = services.library.state(for: container)
+        let previousIDs = state.initializedRuntimeIDs
+        if wasInitialized, let previous = container.initializedRuntimeID, !state.initializedRuntimeIDs.contains(previous) {
+            state.initializedRuntimeIDs.append(previous)
+        }
+        if !state.initializedRuntimeIDs.contains(runtime.id) { state.initializedRuntimeIDs.append(runtime.id) }
+        if state.initializedRuntimeIDs != previousIDs { services.library.saveState(state, for: container) }
+        container.initializedRuntimeID = runtime.id
+        try services.library.save(container)
         return container
     }
 
@@ -241,27 +312,67 @@ public final class Launcher: @unchecked Sendable {
     /// Sets up a container without launching anything ("Set up now", `cell prepare`).
     public func prepareContainer(_ container: Container, status: StatusHandler? = nil) async throws {
         guard container.platform == .windows else { return }
+        let reservation = try await reserveLaunch(in: container)
+        defer { close(reservation) }
         var target = container
         guard let runtime = services.planner.runtime(for: target) else { throw LaunchError.noRuntime(target.name) }
         if target.runtimeID == nil {
             target.runtimeID = runtime.id
             try services.library.save(target)
         }
-        await switchEngineIfNeeded(target, to: runtime, status: status)
+        try await switchEngineIfNeeded(target, to: runtime, status: status)
         target = try await initializeIfNeeded(target, runtime: runtime, status: status)
         try await applySettingsIfNeeded(target, runtime: runtime, status: status)
     }
 
-    /// One Wine engine runs per container at a time: stop the other engine's processes before switching.
-    public func switchEngineIfNeeded(_ container: Container, to runtime: WineRuntime, status: StatusHandler? = nil) async {
-        var state = services.library.state(for: container)
-        if let active = state.activeRuntimeID, active != runtime.id, WineCommands.isServerRunning(container: container),
-           let activeRuntime = services.runtimes.runtime(id: active) {
-            status?("Switching “\(container.name)” to \(runtime.shortName)…")
-            await WineCommands.killAll(container: container, runtime: activeRuntime)
-            for _ in 0..<20 where WineCommands.isServerRunning(container: container) {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+    /// The app and Steam's compatibility helper can both request a launch in the same layer.
+    private func reserveLaunch(in container: Container) async throws -> Int32 {
+        let path = container.directory.appendingPathComponent("launch.lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw LaunchError.unsupported(container.name, "Cell could not reserve this compatibility layer for launch.") }
+        do {
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK || errno == EINTR else {
+                    throw LaunchError.unsupported(container.name, "Cell could not reserve this compatibility layer for launch.")
+                }
+                try await Task.sleep(for: .milliseconds(100))
             }
+            return fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
+    func runningServerRuntime(in container: Container) -> WineRuntime? {
+        guard let pid = WineCommands.serverProcessID(in: container),
+              let path = WineProcessScanner.executablePath(of: pid) else { return nil }
+        let executable = WineProcessScanner.canonicalPath(path)
+        return services.runtimes.runtimes.first {
+            WineProcessScanner.canonicalPath(WineCommands.wineserver(runtime: $0).path) == executable
+        }
+    }
+
+    /// One Wine engine runs per container at a time. Its server must release the prefix before the next engine edits it.
+    public func switchEngineIfNeeded(_ container: Container, to runtime: WineRuntime, status: StatusHandler? = nil) async throws {
+        var state = services.library.state(for: container)
+        let activeRuntime = runningServerRuntime(in: container) ?? services.runtimes.runtime(id: state.activeRuntimeID)
+        if activeRuntime?.id != runtime.id {
+            if WineCommands.isServerRunning(container: container) {
+                guard let activeRuntime else {
+                    throw LaunchError.unsupported(container.name, "A Wine session is still using this compatibility layer. Close it before switching to \(runtime.shortName).")
+                }
+                status?("Switching engine…")
+                await WineCommands.killAll(container: container, runtime: activeRuntime)
+                if WineCommands.isServerRunning(container: container) {
+                    _ = try? await WineCommands.waitForServer(container: container, runtime: activeRuntime, timeout: 10)
+                }
+                guard !WineCommands.isServerRunning(container: container) else {
+                    throw LaunchError.unsupported(container.name, "\(activeRuntime.shortName) still has this compatibility layer open.")
+                }
+            }
+        }
+        if state.activeRuntimeID != runtime.id {
             state.steamPID = nil
             state.steamFlavorKey = nil
             state.steamBackend = nil
@@ -272,29 +383,35 @@ public final class Launcher: @unchecked Sendable {
     }
 
     static func blocksCompatibilityEngineSwitch(_ process: WineProcess) -> Bool {
-        if steamProcesses.contains(process.executableName) { return false }
         // The Service Control Manager starts this daemon even after the EA app or a game has quit.
         // It restarts with the next Wine session. EA's client, installers and games still block the switch.
-        return process.executable.caseInsensitiveCompare(
-            "C:\\Program Files\\Electronic Arts\\EA Desktop\\EA Desktop\\EABackgroundService.exe"
-        ) != .orderedSame
+        let executable = process.executableName
+        return !steamProcesses.contains(executable) && !engineSwitchBackgroundProcesses.contains(executable)
     }
 
-    /// A game that needs a newer Wine engine can restart idle Steam and background services.
+    /// A game that needs a different Wine engine (version, system text, or plugin backend) can restart idle Steam and background services.
     private func prepareCompatibilityEngine(_ plan: LaunchPlan, status: StatusHandler?) async throws {
         let container = plan.container
-        guard plan.app.isGame, let active = services.library.state(for: container).activeRuntimeID,
+        guard plan.app.isGame, let active = runningServerRuntime(in: container)?.id ?? services.library.state(for: container).activeRuntimeID,
               active != plan.runtime.id,
               WineCommands.isServerRunning(container: container) else { return }
+        if plan.fixes.keepRunningSteamClient == true && steamRuns(in: container) {
+            throw LaunchError.unsupported(plan.app.name,
+                "Steam is running on a different Wine engine. Quit Steam from its menu before starting \(plan.app.name) from Cell.")
+        }
         let updatingFocus = services.runtimes.runtime(id: active).map { plan.runtime.fixesSikarugirFocusCompared(to: $0) } ?? false
-        guard plan.fixes.minimumWineVersion != nil || updatingFocus else { return }
+        guard plan.fixes.minimumWineVersion != nil
+            || updatingFocus
+            || plan.fixes.requiresSystemText == true
+            || !plan.fixes.enginePreference.isEmpty
+            || !plan.fixes.preferBackends.isEmpty else { return }
         func running() -> [WineProcess] { WineProcessScanner.scan(containers: [container]) }
         let processes = running()
         if let other = processes.first(where: Self.blocksCompatibilityEngineSwitch) {
             throw LaunchError.unsupported(plan.app.name, "Quit \(other.executableName) before launching this game. Its compatibility profile needs \(plan.runtime.shortName).")
         }
         if processes.contains(where: { $0.executableName == "steam.exe" }) {
-            status?("Closing Steam to change Wine engines…")
+            status?("Switching engine…")
             _ = await requestSteamQuit(in: container)
         }
         func waitingForExit() -> Bool {
@@ -302,10 +419,10 @@ public final class Launcher: @unchecked Sendable {
         }
         for _ in 0..<20 {
             if !waitingForExit() { return }
-            try await Task.sleep(for: .milliseconds(500))
+            try await Task.sleep(for: .milliseconds(150))
         }
-        guard !waitingForExit() else {
-            throw LaunchError.unsupported(plan.app.name, "Quit Steam and any other running Windows apps before switching to \(plan.runtime.shortName).")
+        if let other = running().first(where: Self.blocksCompatibilityEngineSwitch) {
+            throw LaunchError.unsupported(plan.app.name, "Quit \(other.executableName) before launching this game. Its compatibility profile needs \(plan.runtime.shortName).")
         }
     }
 
@@ -313,10 +430,24 @@ public final class Launcher: @unchecked Sendable {
         let runtime = plan.runtime
         let fm = FileManager.default
         try await prepareCompatibilityEngine(plan, status: status)
-        await switchEngineIfNeeded(plan.container, to: runtime, status: status)
+        try await switchEngineIfNeeded(plan.container, to: runtime, status: status)
         var container = try await initializeIfNeeded(plan.container, runtime: runtime, status: status)
-        try container.settings.hostRewrites.write(for: container)
-        ProgramSettings.write(services.planner.programSettings(for: container, overrides: [plan.app.id: plan.decision.backend]), for: container)
+        let state = services.library.state(for: container)
+        let autoRules = container.settings.steamAutoBestHost ? state.steamAutoHostRules : [:]
+        let directHosts = container.settings.steamAutoBestHost ? Set(state.steamAutoHostDirectHosts) : []
+        try container.settings.hostRewrites.write(for: container, autoRules: autoRules, directHosts: directHosts)
+        if plan.usesLocalDXVK {
+            try SteamGameDXVK.installModules(for: plan.app, in: container)
+        }
+        if plan.kind == .steamClient {
+            await prepareSteamLocalGraphics(in: container, runtime: runtime, status: status)
+        }
+        if RockstarLauncherDXVK.isPrepared,
+           RockstarLauncherDXVK.isNeeded(in: container, apps: services.library.apps(in: container.id)) {
+            try RockstarLauncherDXVK.installForwarderIfNeeded(in: container)
+        }
+        ProgramSettings.write(services.planner.programSettings(for: container, overrides: [plan.app.id: plan.decision.backend],
+                                                               launchingWith: runtime), for: container)
 
         // Backend files that live in the prefix.
         let system32 = container.driveC.appendingPathComponent("windows/system32")
@@ -333,7 +464,7 @@ public final class Launcher: @unchecked Sendable {
                 if !sameSize(source32, target32) { try FileOps.cloneItem(at: source32, to: target32) }
             }
         }
-        if plan.decision.backend == .dxvk, let dxvk = services.components.best(.dxvk) {
+        if !plan.usesLocalDXVK, plan.decision.backend == .dxvk, let dxvk = services.components.best(.dxvk) {
             let marker = system32.appendingPathComponent(".chamber-dxvk")
             if (try? String(contentsOf: marker, encoding: .utf8)) != dxvk.id {
                 status?("Installing DXVK into the container…")
@@ -346,8 +477,11 @@ public final class Launcher: @unchecked Sendable {
 
         // Registry: Mac driver, DPI, fonts, per-app AppDefaults, plugin values. Applied only when changed.
         container = try await applySettingsIfNeeded(container, runtime: runtime, status: status)
+        try HorizonCompatibility.prepareGame(plan)
+        services.planner.writeSteamCompatibilityRoutes(for: container)
         if plan.app.isGame || plan.kind != .direct {
             fixGameDisplays(in: container)
+            fixTransportFeverDisplay(in: container)
             setUnrealGraphicsAPI(for: plan)
         }
 
@@ -359,12 +493,9 @@ public final class Launcher: @unchecked Sendable {
             if fm.fileExists(atPath: target.path) && fix.copy.overwrite != true { continue }
             try FileOps.cloneItem(at: source, to: target)
         }
-        for fix in plan.fixes.iniEdits {
-            let context = PathTemplateContext(container: container, app: plan.app, pluginDirectory: fix.plugin.directory)
-            guard let target = context.resolveWritablePath(fix.edit.file) else { continue }
-            var values: [String: String] = [:]
-            for (key, value) in fix.edit.set { values[key] = context.expand(value) ?? value }
-            _ = try? IniEditor.apply(values, section: fix.edit.section, to: target, create: fix.edit.create ?? false)
+        applyPluginINI(plan.fixes.iniEdits, for: plan.app, in: container)
+        if plan.kind != .direct {
+            prepareSteamGameINI(in: container, excluding: plan.app.id)
         }
 
         // Plugin devices: a Windows serial port (COM3) reaches a Mac device (dosdevices/com3 → /dev/cu.usbserial-…).
@@ -430,7 +561,7 @@ public final class Launcher: @unchecked Sendable {
         Cell launch log
         App: \(plan.app.name)
         Engine: \(plan.runtime.name) · flavor \(plan.flavorKey)
-        Graphics: \(plan.decision.backend.displayName) — \(plan.decision.reason)
+        Graphics: \(plan.graphicsName)\(plan.usesHorizon4Vulkan ? "" : " — \(plan.decision.reason)")
         Fallbacks: \(plan.decision.fallbacks.map(\.displayName).joined(separator: ", "))
         Plugins: \(plan.fixes.plugins.map(\.manifest.name).joined(separator: ", "))
         Command: \(plan.commandLine)
@@ -457,7 +588,20 @@ public final class Launcher: @unchecked Sendable {
         let process = Process()
         process.executableURL = plan.loader
         process.arguments = plan.arguments
-        process.environment = plan.environment
+        var environment = plan.environment
+        if steamDirectory != nil, plan.container.settings.steamStabilityMode,
+           let flags = environment["CELL_WEBHELPER_FLAGS"] {
+            if plan.container.settings.steamAutoBestHost {
+                if let noProxy = SteamWebHelperWrapper.noProxyArgument(flags: flags) {
+                    environment["CELL_WEBHELPER_FLAGS"] = flags + " " + noProxy
+                }
+            } else if let route = SteamWebHelperWrapper.storeProxyArgument(
+                vpnBundleIDs: NetworkDiagnostics.connectedVPNs().compactMap(\.bundleIdentifier), flags: flags,
+                manualHosts: Set(plan.container.settings.hostRewrites.rules.keys.compactMap(HostRewrites.normalizedName))) {
+                environment["CELL_WEBHELPER_FLAGS"] = flags + " " + route
+            }
+        }
+        process.environment = environment
         process.currentDirectoryURL = plan.workingDirectory
         process.standardOutput = handle
         process.standardError = handle
@@ -494,6 +638,20 @@ public final class Launcher: @unchecked Sendable {
     /// Before Steam starts: faster downloads, the web UI fix, and Steam's own update downloaded at full speed.
     private func prepareSteamClient(_ steam: URL, container: Container, status: StatusHandler?) async {
         SteamClientUpdater.applyDownloadSettings(steamDirectory: steam)
+        if container.settings.steamLightLibrary { SteamIntegration.lightenLibrary(steamDirectory: steam) }
+        if container.settings.steamSkipStartupAds { SteamIntegration.skipStartupAds(steamDirectory: steam) }
+        if let ranch = services.library.apps(in: container.id).first(where: { $0.steamAppID == "1119730" }),
+           services.planner.fixes(for: ranch, container: container).plugins.contains(where: { $0.id == "dev.cell.game.ranch-simulator" }) {
+            SteamIntegration.prepareRanchLaunchOptions(steamDirectory: steam)
+        }
+        if let train = services.library.apps(in: container.id).first(where: { $0.steamAppID == "2362300" }),
+           services.planner.fixes(for: train, container: container).plugins.contains(where: { $0.id == "dev.cell.game.train-sim-world-4" }) {
+            SteamIntegration.prepareTrainSimWorldLaunchOptions(steamDirectory: steam)
+        }
+        if let gta = services.library.apps(in: container.id).first(where: { $0.steamAppID == "3240220" }),
+           services.planner.fixes(for: gta, container: container).steamLaunchArguments.contains("-nobattleye") {
+            SteamIntegration.prepareGTAEnhancedStoryMode(steamDirectory: steam)
+        }
         let others = services.library.containers.filter { $0.id != container.id }.compactMap { SteamIntegration.steamDirectory(in: $0) }
         SteamClientUpdater.shareUpdateHosts(to: steam, from: others)
         var state = services.library.state(for: container)
@@ -509,6 +667,52 @@ public final class Launcher: @unchecked Sendable {
             SteamWebHelperWrapper.install(steamDirectory: steam)
         } else {
             SteamWebHelperWrapper.uninstall(steamDirectory: steam)
+        }
+        if container.settings.steamAutoBestHost {
+            state = services.library.state(for: container)
+            let initialSetup = SteamNetworkOptimizer.isInitialHostSetup(
+                state: state,
+                manualRules: container.settings.hostRewrites.rules
+            )
+            if initialSetup {
+                if container.settings.steamScanBeforeLaunch {
+                    let scan = await SteamNetworkOptimizer.performInitialHostScan(
+                        in: container,
+                        services: services,
+                        status: status
+                    )
+                    status?("Applied \(scan.bestRules.count) Steam host IPs.")
+                }
+            } else {
+                if container.settings.steamScanBeforeLaunch {
+                    await SteamNetworkOptimizer.refreshStoreHost(
+                        in: container,
+                        services: services,
+                        forceDiscovery: true,
+                        status: status
+                    )
+                    _ = await SteamNetworkOptimizer.repairMissingManagedHosts(
+                        in: container,
+                        services: services,
+                        status: status
+                    )
+                }
+                _ = await SteamNetworkOptimizer.evaluateSteamCommunitySupport(
+                    in: container,
+                    services: services,
+                    reuseExistingIfReachable: true,
+                    status: status
+                )
+                state = services.library.state(for: container)
+                if !state.steamAutoHostRules.isEmpty {
+                    try? container.settings.hostRewrites.write(
+                        for: container,
+                        autoRules: state.steamAutoHostRules,
+                        directHosts: Set(state.steamAutoHostDirectHosts)
+                    )
+                }
+            }
+            await SteamHostMonitor.shared.beginSession(for: container, library: services.library)
         }
     }
 
@@ -541,17 +745,52 @@ public final class Launcher: @unchecked Sendable {
         guard plan.kind != .direct else { return false }
         let state = services.library.state(for: plan.container)
         guard let pid = state.steamPID, ProcessRunner.isAlive(pid) else { return false }
-        return plan.kind == .steamClient || state.steamFlavorKey == plan.flavorKey
+        if plan.kind == .steamClient { return steamWebHelperRuns(in: plan.container) }
+        return state.steamFlavorKey == plan.flavorKey
+    }
+
+    private func steamWebHelperRuns(in container: Container) -> Bool {
+        WineProcessScanner.scan(containers: [container]).contains {
+            $0.executableName == SteamWebHelperWrapper.helperName || $0.executableName == SteamWebHelperWrapper.realName
+        }
     }
 
     /// Keeps the Dock name list (and the library that reads it) current before Wine starts something (DockNames).
     public func updateDockNames(for container: Container) {
         guard container.platform == .windows else { return }
+        HorizonCompatibility.refreshInstalledHorizon4Vulkan(in: container, services: services)
         DockNames.installLibrary()
         DockNames.writeList(for: container, apps: services.library.apps(in: container.id))
         // What each game needs however it starts (Steam's window included): see ProgramSettings.
         ProgramSettings.write(services.planner.programSettings(for: container), for: container)
         services.planner.writeSteamCompatibilityRoutes(for: container)
+    }
+
+    private func prepareSteamLocalGraphics(in container: Container, runtime: WineRuntime, status: StatusHandler?) async {
+        let allApps = services.library.apps(in: container.id)
+        let useRockstarDXMT = RockstarLauncherDXMT.applies(to: runtime, apps: allApps)
+        if useRockstarDXMT, !RockstarLauncherDXMT.isPrepared {
+            do { try await RockstarLauncherDXMT.prepare(status: status) }
+            catch { status?(error.localizedDescription) }
+        }
+        if !(useRockstarDXMT && RockstarLauncherDXMT.isPrepared), !RockstarLauncherDXVK.isPrepared,
+           RockstarLauncherDXVK.isNeeded(in: container, apps: allApps) {
+            do { try await RockstarLauncherDXVK.prepare(runtimes: services.runtimes.runtimes, status: status) }
+            catch { status?(error.localizedDescription) }
+        }
+        let apps = allApps.filter { app in
+            let fixes = services.planner.fixes(for: app, container: container)
+            guard let decision = services.planner.decision(for: app, container: container, fixes: fixes, runtime: runtime) else { return false }
+            return SteamGameDXVK.selected(for: app, fixes: fixes, backend: decision.backend, runtime: runtime)
+        }
+        guard !apps.isEmpty else { return }
+        do {
+            try await SteamGameDXVK.prepare(runtimes: services.runtimes.runtimes, status: status)
+            for app in apps where !SteamGameDXVK.modulesInstalled(for: app, in: container) {
+                do { try SteamGameDXVK.installModules(for: app, in: container) }
+                catch { status?(error.localizedDescription) }
+            }
+        } catch { status?(error.localizedDescription) }
     }
 
     /// Sets Unreal games to the display's full resolution and borderless fullscreen before anything that can
@@ -564,13 +803,24 @@ public final class Launcher: @unchecked Sendable {
         guard container.settings.nativeGameResolution else { return }
         let high = container.settings.highResolution
         let apps = services.library.apps(in: container.id)
-        let skipped = Set(apps.filter { $0.settings.nativeResolution == false }.compactMap { GameDisplayFixer.unrealProject(of: $0)?.lowercased() })
-        // Experimental: games set to a display of their own get its size, the rest the layer's display.
+        var skipped = Set<String>()
+        // Per-game display overrides: apply point resolution when a plugin or user disables Retina high-res.
         var own: [String: GameDisplayFixer.Size] = [:]
-        for app in apps where app.settings.displayID != nil && app.settings.nativeResolution != false {
-            if let project = GameDisplayFixer.unrealProject(of: app)?.lowercased(),
-               let size = GameDisplayFixer.targetSize(highResolution: high, display: .resolve(app.settings.displayID)) {
-                own[project] = size
+        for app in apps where app.analysis?.engine == .unreal {
+            let project = GameDisplayFixer.unrealProject(of: app)?.lowercased()
+            let name = app.name.lowercased().filter { $0.isLetter || $0.isNumber }
+            let projects = Set([project, name].compactMap { $0 }.filter { !$0.isEmpty })
+            let fixes = services.planner.fixes(for: app, container: container)
+            let appHigh = app.settings.highResolution ?? fixes.highResolution ?? high
+            let wantsNative = app.settings.nativeResolution ?? fixes.nativeResolution ?? true
+            if !wantsNative && appHigh == high {
+                skipped.formUnion(projects)
+                continue
+            }
+            if app.settings.displayID != nil || appHigh != high {
+                if let size = GameDisplayFixer.targetSize(highResolution: appHigh, display: .resolve(app.settings.displayID ?? container.settings.displayID)) {
+                    for project in projects { own[project] = size }
+                }
             }
         }
         if let size = GameDisplayFixer.targetSize(highResolution: high, display: .resolve(container.settings.displayID)) {
@@ -585,8 +835,47 @@ public final class Launcher: @unchecked Sendable {
     public func prepareGames(in container: Container) {
         guard container.platform == .windows, container.isInitialized else { return }
         fixGameDisplays(in: container)
+        fixTransportFeverDisplay(in: container)
         for app in services.library.apps(in: container.id) where app.analysis?.unityProduct != nil { learnFromGameLog(app, container: container) }
         setUnrealGraphicsAPI(in: container)
+        prepareSteamGameINI(in: container)
+    }
+
+    private func fixTransportFeverDisplay(in container: Container) {
+        guard let app = services.library.apps(in: container.id).first(where: { $0.steamAppID == "1066780" }),
+              services.planner.fixes(for: app, container: container).plugins.contains(where: { $0.id == "dev.cell.game.transport-fever-2" }),
+              !WineProcessScanner.scan(containers: [container]).contains(where: { $0.executableName == "transportfever2.exe" }),
+              let steam = SteamIntegration.steamDirectory(in: container) else { return }
+        let display = DisplayInfo.resolve(app.settings.displayID ?? container.settings.displayID)
+        guard let available = GameDisplayFixer.targetSize(highResolution: false, display: display) else { return }
+        let size = GameDisplayFixer.Size(width: min(1280, available.width * 9 / 10),
+                                         height: min(768, available.height * 9 / 10))
+        let userdata = steam.appendingPathComponent("userdata")
+        for account in (try? FileManager.default.contentsOfDirectory(at: userdata, includingPropertiesForKeys: nil)) ?? []
+            where account.lastPathComponent.utf8.allSatisfy({ (48...57).contains($0) }) {
+            let settings = account.appendingPathComponent("1066780/local/settings.lua")
+            guard let original = try? String(contentsOf: settings, encoding: .utf8),
+                  let updated = GameDisplayFixer.transportDesktop(original, size: size)
+                    ?? GameDisplayFixer.fixTransportFeverDisplay(original, size: size) else { continue }
+            try? updated.write(to: settings, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func prepareSteamGameINI(in container: Container, excluding appID: UUID? = nil) {
+        for app in services.library.apps(in: container.id) where app.kind == .steamGame && app.id != appID {
+            let edits = services.planner.fixes(for: app, container: container).iniEdits
+                .filter { $0.edit.prepareForSteam == true }
+            applyPluginINI(edits, for: app, in: container)
+        }
+    }
+
+    private func applyPluginINI(_ edits: [PluginIniFix], for app: AppEntry, in container: Container) {
+        for fix in edits {
+            let context = PathTemplateContext(container: container, app: app, pluginDirectory: fix.plugin.directory)
+            guard let target = context.resolveWritablePath(fix.edit.file) else { continue }
+            let values = fix.edit.set.mapValues { context.expand($0) ?? $0 }
+            _ = try? IniEditor.apply(values, section: fix.edit.section, to: target, create: fix.edit.create ?? false)
+        }
     }
 
     /// What a game's own log tells: a Unity game that wanted an exclusive-fullscreen mode the Mac's screen doesn't
@@ -632,8 +921,22 @@ public final class Launcher: @unchecked Sendable {
     private func prepareSteam(for plan: LaunchPlan, status: StatusHandler?) async throws -> Bool {
         let state = services.library.state(for: plan.container)
         guard let pid = state.steamPID, ProcessRunner.isAlive(pid) else { return false }
-        if plan.kind == .steamClient || state.steamFlavorKey == plan.flavorKey
-            || plan.container.settings.steamRestartPolicy == .never {
+        if plan.kind == .steamClient {
+            if steamWebHelperRuns(in: plan.container) { return true }
+            kill(pid, SIGTERM)
+            for _ in 0..<10 where ProcessRunner.isAlive(pid) { try await Task.sleep(for: .milliseconds(150)) }
+            if ProcessRunner.isAlive(pid) {
+                kill(pid, SIGKILL)
+                for _ in 0..<10 where ProcessRunner.isAlive(pid) { try await Task.sleep(for: .milliseconds(150)) }
+            }
+            guard !ProcessRunner.isAlive(pid) else {
+                throw LaunchError.unsupported(plan.app.name, "Steam is still running. Quit it before reopening Steam.")
+            }
+            forgetSteam(in: plan.container)
+            return false
+        }
+        if state.steamFlavorKey == plan.flavorKey || plan.container.settings.steamRestartPolicy == .never
+            || (plan.fixes.keepRunningSteamClient == true && state.steamRuntimeID == plan.runtime.id) {
             return true
         }
         status?("Restarting Steam with \(plan.decision.backend.displayName)…")
@@ -660,7 +963,8 @@ public final class Launcher: @unchecked Sendable {
               session.attempt < Self.maximumAttempts else { return nil }
         let plan = session.plan
         let learned = services.library.app(id: plan.app.id)?.learned ?? plan.app.learned
-        let failedHere = Set(learned.failedBackends(on: plan.runtime.id))
+        let profile = plan.fixes.graphicsFailureProfile
+        let failedHere = Set(learned.failedBackends(on: plan.runtime.id, profile: profile))
         if let backend = plan.decision.fallbacks.first(where: { !failedHere.contains($0) }) {
             return (backend, plan.runtime.id)
         }
@@ -668,7 +972,7 @@ public final class Launcher: @unchecked Sendable {
         // programs don't crash because of graphics) and only while nothing else runs here, because switching
         // engines stops everything in the container.
         guard services.planner.drawsItsOwnText(plan.app), WineProcessScanner.scan(containers: [plan.container]).isEmpty else { return nil }
-        if let engine = plan.engineFallbacks.first(where: { learned.failedBackends(on: $0).isEmpty }) {
+        if let engine = plan.engineFallbacks.first(where: { learned.failedBackends(on: $0, profile: profile).isEmpty }) {
             return (nil, engine)
         }
         return nil
@@ -708,7 +1012,7 @@ public final class Launcher: @unchecked Sendable {
             if session.startedSteam, !outcome.crashedEarly, !session.stopRequested {
                 Task { await self.quitSteamIfOnlyItRuns(in: plan.container) }
             }
-            if outcome.crashedEarly, plan.app.kind == .steamGame, plan.kind == .direct,
+            if outcome.crashedEarly, plan.app.kind == .steamGame, plan.kind == .direct, !plan.requiresSignedInSteamSession,
                plan.fixes.preferGameExecutable != true,
                self.nextAttempt(after: outcome, session: session) == nil {
                 // Every engine failed when started on its own: let Steam start it the way it knows (last resort).
@@ -761,10 +1065,9 @@ public final class Launcher: @unchecked Sendable {
             app.learned.lastExitCode = exitCode
             app.learned.lastSessionLength = duration
             app.learned.updatedAt = Date()
-            let combination = "\(plan.runtime.id)|\(plan.decision.backend.rawValue)"
             if crashedEarly {
-                if !app.learned.failedBackends.contains(plan.decision.backend) { app.learned.failedBackends.append(plan.decision.backend) }
-                if !app.learned.failedCombinations.contains(combination) { app.learned.failedCombinations.append(combination) }
+                app.learned.recordGraphicsFailure(runtimeID: plan.runtime.id, backend: plan.decision.backend,
+                                                  profile: plan.fixes.graphicsFailureProfile)
                 if app.learned.workingBackend == plan.decision.backend && app.learned.workingRuntimeID == plan.runtime.id {
                     app.learned.workingBackend = nil
                     app.learned.workingRuntimeID = nil
@@ -829,7 +1132,16 @@ public final class Launcher: @unchecked Sendable {
         process.executableURL = plan.loader
         process.arguments = args
         var environment = plan.environment
-        if let extraDllOverrides { environment["WINEDLLOVERRIDES"] = [environment["WINEDLLOVERRIDES"], extraDllOverrides].compactMap { $0 }.joined(separator: ";") }
+        var overrides = [environment["WINEDLLOVERRIDES"], extraDllOverrides]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        if KnownInstallers.isEpicGamesLauncherMSI(url),
+           !overrides.contains(where: { $0.localizedCaseInsensitiveContains("mscoree=") }) {
+            overrides.append("mscoree=d")
+        }
+        if !overrides.isEmpty {
+            environment["WINEDLLOVERRIDES"] = overrides.joined(separator: ";")
+        }
         process.environment = environment
         process.currentDirectoryURL = url.deletingLastPathComponent()
         process.standardOutput = handle
@@ -898,11 +1210,10 @@ public final class Launcher: @unchecked Sendable {
         for crash in Self.earlySteamGameCrashes(in: text) {
             guard let app = services.library.apps(in: container.id).first(where: { $0.steamAppID == crash }) else { continue }
             // The game ran with its own graphics engine (ProgramSettings), not Steam's.
-            guard let backend = services.planner.decision(for: app, container: container, runtime: runtime)?.backend else { continue }
+            let fixes = services.planner.fixes(for: app, container: container)
+            guard let backend = services.planner.decision(for: app, container: container, fixes: fixes, runtime: runtime)?.backend else { continue }
             _ = try? services.library.update(appID: app.id) { app in
-                let combination = "\(runtimeID)|\(backend.rawValue)"
-                if !app.learned.failedCombinations.contains(combination) { app.learned.failedCombinations.append(combination) }
-                if !app.learned.failedBackends.contains(backend) { app.learned.failedBackends.append(backend) }
+                app.learned.recordGraphicsFailure(runtimeID: runtimeID, backend: backend, profile: fixes.graphicsFailureProfile)
                 if app.learned.workingRuntimeID == runtimeID && app.learned.workingBackend == backend {
                     app.learned.workingRuntimeID = nil
                     app.learned.workingBackend = nil
@@ -929,8 +1240,10 @@ public final class Launcher: @unchecked Sendable {
             if line.contains("adding PID"), line.lowercased().contains(".exe"), !line.contains("UnityCrashHandler") {
                 started[pid] = (appID, date)
             } else if line.contains("no longer tracking PID"), let entry = started.removeValue(forKey: pid),
-                      let code = words.last.flatMap(Int.init), code != 0, date.timeIntervalSince(entry.at) < 20 {
-                if !crashes.contains(entry.appID) { crashes.append(entry.appID) }
+                      let code = words.last.flatMap(Int.init) {
+                let duration = date.timeIntervalSince(entry.at)
+                let isCrashCode = code < 0 || code > 255 || (code != 0 && duration < 5)
+                if isCrashCode, duration < 20, !crashes.contains(entry.appID) { crashes.append(entry.appID) }
             }
         }
         return crashes
@@ -939,7 +1252,8 @@ public final class Launcher: @unchecked Sendable {
     /// The engine whose wineserver currently runs the container (or the one it would use).
     func activeRuntime(for container: Container) -> WineRuntime? {
         let state = services.library.state(for: container)
-        return services.runtimes.runtime(id: state.activeRuntimeID ?? "") ?? services.planner.runtime(for: container)
+        return runningServerRuntime(in: container) ?? services.runtimes.runtime(id: state.activeRuntimeID)
+            ?? services.planner.runtime(for: container)
     }
 
     /// Requests a shutdown through Steam's own Exit path.

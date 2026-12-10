@@ -2,19 +2,33 @@
   "schemaVersion": 1,
   "id": "dev.cell.game.forza-horizon-4",
   "name": "Forza Horizon 4",
-  "version": "1.0.1",
+  "version": "1.3.0",
   "author": "Cell",
-  "summary": "Enables D3DMetal for Direct3D 12 and configures GPU profile spoofing and windowed startup.",
-  "useWhen": "Forza Horizon 4 opens with a black or blank screen, or stalls during startup before reaching the menu or Xbox sign-in.",
+  "summary": "Prepares Wine, the Direct3D 12 repair and Xbox sign-in in the existing Steam layer.",
+  "useWhen": "Forza Horizon 4 opens with a blank screen, stalls at startup, or stretches foliage.",
   "priority": 10,
   "match": {
     "any": [
-      { "steamAppID": "1293830" },
-      { "executable": "ForzaHorizon4.exe" },
-      { "productName": "Forza Horizon 4*" }
+      {
+        "steamAppID": "1293830"
+      },
+      {
+        "executable": "ForzaHorizon4.exe"
+      },
+      {
+        "productName": "Forza Horizon 4*"
+      }
     ]
   },
   "options": [
+    {
+      "id": "renderer",
+      "title": "Direct3D 12 renderer",
+      "type": "choice",
+      "choices": ["Automatic", "D3DMetal"],
+      "default": "Automatic",
+      "help": "Automatic uses VKD3D-Proton on macOS 27 or later. The first launch builds its shaders."
+    },
     {
       "id": "gpuProfile",
       "title": "GPU profile",
@@ -27,25 +41,13 @@
       ],
       "default": "Intel Arc A750",
       "help": "Spoofs a dedicated desktop GPU to satisfy Forza Horizon 4's hardware detection under D3DMetal."
-    },
-    {
-      "id": "windowedStartup",
-      "title": "Windowed startup mode",
-      "type": "toggle",
-      "default": "true",
-      "help": "Starts in windowed mode to avoid the D3D12 exclusive fullscreen black screen bug. Press Alt+Enter to switch display modes in-game."
-    },
-    {
-      "id": "directLaunch",
-      "title": "Direct game launch",
-      "type": "toggle",
-      "default": "false",
-      "help": "Starts ForzaHorizon4.exe directly with D3DMetal and Steam integration rather than launching through the Steam client UI."
     }
   ],
   "fixes": {
     "graphics": {
-      "prefer": ["d3dmetal"]
+      "prefer": [
+        "d3dmetal"
+      ]
     },
     "registry": [
       {
@@ -59,21 +61,36 @@
       "set": {
         "D3DM_VENDOR_ID": "0x8086",
         "D3DM_DEVICE_ID": "0x56a1",
-        "D3DM_DEVICE_DESCRIPTION": "Intel(R) Arc(TM) A750 Graphics"
+        "D3DM_DEVICE_DESCRIPTION": "Intel(R) Arc(TM) A750 Graphics",
+        "HB_TSSHIM_EXPLICIT_INPUT_OFFSETS": "1"
       }
     },
     "wine": {
-      "startFullscreen": false,
       "preferBorderlessFullscreen": false,
       "scrollMode": "notched"
     },
     "notes": [
-      "Uses D3DMetal for Direct3D 12 translation.",
+      "Uses VKD3D-Proton or D3DMetal for Direct3D 12 translation.",
       "Spoofs an Intel Arc A750 GPU profile by default to satisfy D3D12 hardware validation under D3DMetal (configurable under Options).",
-      "Starts in windowed mode to avoid exclusive fullscreen swapchain hangs. Use Alt+Enter to toggle fullscreen once loaded."
+      "Forza queries the Windows Visual C++ app package before creating its game window. This lookup requires a Wine engine with app-package support, which varies between Wine builds.",
+      "Forza also needs an active Steam session. Some Wine builds hang while loading Steam’s client library even after the Visual C++ lookup succeeds."
     ]
   },
   "optionFixes": {
+    "renderer=Automatic": {
+      "environment": {
+        "set": {
+          "CELL_HORIZON4_VULKAN": "1"
+        }
+      }
+    },
+    "renderer=D3DMetal": {
+      "environment": {
+        "set": {
+          "CELL_HORIZON4_VULKAN": "0"
+        }
+      }
+    },
     "gpuProfile=Intel Arc A750": {
       "environment": {
         "set": {
@@ -109,17 +126,24 @@
           "D3DM_DEVICE_DESCRIPTION": ""
         }
       }
-    },
-    "windowedStartup": {
-      "wine": {
-        "startFullscreen": false,
-        "preferBorderlessFullscreen": false
-      }
-    },
-    "directLaunch": {
-      "steam": {
-        "preferGameExecutable": true
-      }
     }
-  }
+  },
+  "diagnostics": [
+    {
+      "id": "forza-horizon-4.package-query",
+      "log": "wine",
+      "pattern": "GetPackagesByPackageFamily[^\r\n]*Microsoft\\.VCLibs\\.140\\.00[^\r\n]*stub",
+      "severity": "error",
+      "title": "Wine lacks the Visual C++ app-package lookup Forza needs",
+      "advice": "Use a Wine engine that implements GetPackagesByPackageFamily, such as a recent Highball engine. GPU and display settings cannot supply this Windows API."
+    },
+    {
+      "id": "forza-horizon-4.steam-session",
+      "log": "wine",
+      "pattern": "SteamAPI_Init\\(\\) failed; connect to global user failed",
+      "severity": "error",
+      "title": "Forza could not connect to a signed-in Steam session",
+      "advice": "Sign in to the Steam client in this translation layer and launch Forza from its Steam library."
+    }
+  ]
 }

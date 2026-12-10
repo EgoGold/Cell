@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.happys-humble-burger-farm",
+  "name": "Happy's Humble Burger Farm",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Happy's Humble Burger Farm on Wine 11 + DXMT with Mission Control friendly cursor confinement and forced DirectInput mouse warp.",
+  "useWhen": "Camera mouse look fails or Mission Control cannot be triggered.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1433340" },
+      { "executable": "Happy's Humble Burger Farm.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "force",
+      "recoverInputOnFocus": true
+    }
+  }
+}

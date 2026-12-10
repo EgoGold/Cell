@@ -231,6 +231,50 @@ static void watch_windows(HANDLE helper) {
     }
 }
 
+/* Returns non-zero if `text` contains `sw` as a standalone whitespace-delimited switch. */
+static int has_standalone_switch(const wchar *text, const wchar *sw) {
+    if (!text || !sw || !*sw) return 0;
+    size_t len = 0;
+    while (sw[len]) len++;
+    for (const wchar *p = text; *p; p++) {
+        if (p != text && p[-1] != ' ' && p[-1] != '\t') continue;
+        size_t i = 0;
+        while (i < len && p[i] == sw[i]) i++;
+        if (i == len && (p[i] == 0 || p[i] == ' ' || p[i] == '\t')) return 1;
+    }
+    return 0;
+}
+
+/* Copies `src` to `dst`, stripping standalone `--disable-gpu` and `--disable-gpu-compositing` when requested. */
+static wchar *append_filtered(wchar *dst, const wchar *src, wchar *last, int strip_disable_gpu) {
+    if (!strip_disable_gpu) return append(dst, src, last);
+    const wchar *p = src;
+    while (*p && dst < last) {
+        if (*p == ' ' || *p == '\t') {
+            *dst++ = *p++;
+            continue;
+        }
+        const wchar *tok = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        size_t len = (size_t)(p - tok);
+        const wchar *s1 = L"--disable-gpu";
+        const wchar *s2 = L"--disable-gpu-compositing";
+        size_t i1 = 0, i2 = 0;
+        while (i1 < len && s1[i1] && tok[i1] == s1[i1]) i1++;
+        while (i2 < len && s2[i2] && tok[i2] == s2[i2]) i2++;
+        int match = (i1 == len && s1[i1] == 0) || (i2 == len && s2[i2] == 0);
+        if (match) {
+            if (dst > command && (dst[-1] == ' ' || dst[-1] == '\t') && (*p == ' ' || *p == '\t' || *p == 0)) {
+                dst--;
+            }
+            continue;
+        }
+        for (size_t k = 0; k < len && dst < last; k++) *dst++ = tok[k];
+    }
+    *dst = 0;
+    return dst;
+}
+
 void start(void) {
     DWORD length = GetModuleFileNameW(0, path, PATH_CAPACITY);
     if (length < 5 || length > PATH_CAPACITY - 16) ExitProcess(87);
@@ -239,10 +283,12 @@ void start(void) {
 
     wchar *last = command + COMMAND_CAPACITY - 1;
     const wchar *original = GetCommandLineW();
-    wchar *end = append(command, original, last);
     DWORD custom = GetEnvironmentVariableW(L"CELL_WEBHELPER_FLAGS", flags, FLAGS_CAPACITY);
+    const wchar *active_flags = (custom > 0 && custom < FLAGS_CAPACITY) ? flags : L"--in-process-gpu --disable-gpu";
+    int strip_disable_gpu = (custom > 0 && custom < FLAGS_CAPACITY && !has_standalone_switch(active_flags, L"--disable-gpu"));
+    wchar *end = append_filtered(command, original, last, strip_disable_gpu);
     end = append(end, L" ", last);
-    append(end, custom > 0 && custom < FLAGS_CAPACITY ? flags : L"--in-process-gpu --disable-gpu", last);
+    append(end, active_flags, last);
 
     GetStartupInfoW(&startup);
     startup.cb = sizeof(startup);

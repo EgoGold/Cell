@@ -17,6 +17,7 @@ let package = Package(
             name: "CellCore",
             dependencies: ["CellArchive"],
             linkerSettings: [
+                .linkedFramework("CoreAudio"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("Carbon"),
                 .linkedFramework("ImageIO"),

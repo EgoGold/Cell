@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.cooking-simulator-2",
+  "name": "Cooking Simulator 2: Better Together",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Forces Direct3D 11 on Wine 11 + DXMT and avoids Retina over-rendering for Cooking Simulator 2.",
+  "useWhen": "Cooking Simulator 2 crashes on startup under Unity 6 Direct3D 12 or has poor performance.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "2455360" },
+      { "executable": "Cooking Simulator 2.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "force",
+      "recoverInputOnFocus": true
+    }
+  }
+}

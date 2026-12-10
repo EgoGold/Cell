@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.cafemart-simulator",
+  "name": "Cafemart Simulator",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Forces Direct3D 11 on Wine 11 + DXMT to avoid Unity 6's DirectML Direct3D 12 crash and Retina fill-rate slowdown.",
+  "useWhen": "Cafemart Simulator crashes on startup with DirectML/D3D12 errors or has low frame rates.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "3408110" },
+      { "executable": "Cafemart Simulator.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true
+    }
+  }
+}

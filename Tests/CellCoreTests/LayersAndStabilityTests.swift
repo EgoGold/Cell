@@ -31,8 +31,13 @@ final class EngineCheckTests: XCTestCase {
         XCTAssertTrue(check.direct3D11)
         XCTAssertFalse(check.runsDirect3D11)
         XCTAssertEqual(check.stoppedAt, "swapchain")
-        XCTAssertFalse(check.isConclusive)
-        XCTAssertEqual(check.summary, "Check incomplete — rendering capability unknown")
+        XCTAssertTrue(check.isConclusive)
+        XCTAssertEqual(check.summary, "Crashes when a game opens its window")
+
+        let factoryCrash = EngineProbe.parse("probe 1\n", runtimeID: "wine11", backend: .d3dmetal, fingerprint: "f2", exitCode: 5)
+        XCTAssertEqual(factoryCrash.stoppedAt, "factory")
+        XCTAssertTrue(factoryCrash.isConclusive)
+        XCTAssertFalse(factoryCrash.runsDirect3D11)
     }
 
     /// Wine's own renderer without a usable GPU: Wine's stand-in adapter and no Direct3D 11 device.
@@ -201,6 +206,38 @@ final class GameDisplayFixerTests: XCTestCase {
         XCTAssertNil(GameDisplayFixer.fixUnreal(windowed, size: .init(width: 2940, height: 1912)))
     }
 
+    func testTrainSimWorldSettingsInDocumentsGetMissingDisplayKeys() throws {
+        let container = Container(name: "Train Sim World 3 Test")
+        defer { try? FileManager.default.removeItem(at: container.directory) }
+        let folder = container.driveC.appendingPathComponent(
+            "users/nico/Documents/My Games/TrainSimWorld3/Saved/Config/WindowsNoEditor", isDirectory: true)
+        let file = folder.appendingPathComponent("GameUserSettings.ini")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let subclass = "[/Script/TS2Prototype.TS2GameUserSettings]"
+        let text = """
+        \(subclass)
+        bUseVSync=True
+
+        [/Script/Engine.GameUserSettings]
+        bUseVSync=False
+        """
+        try text.write(to: file, atomically: true, encoding: .utf8)
+
+        let discovered = GameDisplayFixer.unrealSettingsFiles(in: container)
+        XCTAssertEqual(discovered.map { $0.project }, ["TrainSimWorld3"])
+        XCTAssertEqual(discovered.map { $0.file }, [file])
+
+        let size = GameDisplayFixer.Size(width: 1470, height: 956)
+        let fixed = try XCTUnwrap(GameDisplayFixer.fixUnreal(text, size: size))
+        let primary = try XCTUnwrap(fixed.components(separatedBy: "\n\n").first)
+        XCTAssertTrue(primary.hasPrefix(subclass + "\n"))
+        let keys = primary.components(separatedBy: "\n")
+        XCTAssertTrue(keys.contains("ResolutionSizeX=1470"))
+        XCTAssertTrue(keys.contains("ResolutionSizeY=956"))
+        XCTAssertTrue(keys.contains("FullscreenMode=1"))
+        XCTAssertNil(GameDisplayFixer.fixUnreal(fixed, size: size))
+    }
+
     func testWindowsLineEndingsSurvive() throws {
         let crlf = escapeTheBackrooms.replacingOccurrences(of: "\n", with: "\r\n")
         let fixed = try XCTUnwrap(GameDisplayFixer.fixUnreal(crlf, size: .init(width: 2940, height: 1912)))
@@ -321,6 +358,13 @@ final class UnrealAndDialogTests: XCTestCase {
         XCTAssertEqual(GameDisplayFixer.setUnrealDirect3D11(false, container: container).count, 1)
         XCTAssertFalse(try String(contentsOf: folder.appendingPathComponent("Engine.ini"), encoding: .utf8).contains("DefaultGraphicsRHI_DX11"))
         XCTAssertTrue(GameDisplayFixer.setUnrealDirect3D11(false, container: container).isEmpty)
+
+        // Point resolution downscaling for highResolution: false plugin overrides
+        let point = GameDisplayFixer.Size(width: 1470, height: 956)
+        let bigIni = "[/Script/Engine.GameUserSettings]\nFullscreenMode=1\nResolutionSizeX=2940\nResolutionSizeY=1912\nLastUserConfirmedResolutionSizeX=2940\nLastUserConfirmedResolutionSizeY=1912\nDesiredScreenWidth=2940\nDesiredScreenHeight=1912\nLastUserConfirmedDesiredScreenWidth=2940\nLastUserConfirmedDesiredScreenHeight=1912\n"
+        let downscaled = try XCTUnwrap(GameDisplayFixer.fixUnreal(bigIni, size: point))
+        XCTAssertTrue(downscaled.contains("ResolutionSizeX=1470"))
+        XCTAssertTrue(downscaled.contains("ResolutionSizeY=956"))
     }
 
     func testGamesThatNeverRanGetAConfigToo() throws {

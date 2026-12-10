@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.islands-of-insight",
+  "name": "Islands of Insight",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Islands of Insight on Wine 11 with DXMT Direct3D 11 and point resolution for better performance.",
+  "useWhen": "Islands of Insight runs poorly at full Retina resolution.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "2071500" },
+      { "executable": "IslandsofInsight*.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "arguments": {
+      "append": ["-dx11"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.raft",
+  "name": "Raft",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Raft on Wine 11 + DXMT with confinement cursor capture and automatic focus recapture after switching apps or Mission Control.",
+  "useWhen": "Raft loses camera mouse capture or locks the pointer to the center when using Mission Control or Cmd+Tab.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "648800" },
+      { "executable": "Raft.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "force",
+      "recoverInputOnFocus": true
+    }
+  }
+}

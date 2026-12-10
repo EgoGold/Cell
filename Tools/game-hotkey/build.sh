@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 clang -arch x86_64 -arch arm64 -mmacosx-version-min=11.0 -Os -Wall -Werror -Wno-deprecated-declarations \
-    -fobjc-arc -fblocks -framework AppKit -framework Carbon hotkey.m -o cell-game-hotkey
+    -fobjc-arc -fblocks -framework AppKit -framework Carbon -framework CoreGraphics hotkey.m -o cell-game-hotkey
 codesign --force --sign - cell-game-hotkey >/dev/null 2>&1
 python3 -I - <<'PY'
 import base64

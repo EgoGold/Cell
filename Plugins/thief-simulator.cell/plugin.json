@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.thief-simulator",
+  "name": "Thief Simulator",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Thief Simulator (Unity Direct3D 11) on Wine 11 + DXMT at point resolution (1470x956) for much higher FPS than D3DMetal Retina rendering.",
+  "useWhen": "Thief Simulator runs slowly or stutters under D3DMetal or Retina mode.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "704850" },
+      { "executable": "thief.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true
+    }
+  }
+}

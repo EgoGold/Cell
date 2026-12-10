@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.shawarma-legend",
+  "name": "Shawarma Legend",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Shawarma Legend on Wine 11 with DXMT instead of D3DMetal, avoiding the Direct3D CheckMultisampleQualityLevels crash at startup.",
+  "useWhen": "Shawarma Legend shows 'Win32 function failed: HRESULT 0x80070057 / CheckMultisampleQualityLevels' at launch.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "3036080" },
+      { "executable": "Shawarma Legend.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt"],
+      "avoid": ["d3dmetal"]
+    }
+  }
+}

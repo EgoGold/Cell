@@ -34,7 +34,7 @@ struct SectionCard<Content: View>: View {
         VStack(alignment: .leading, spacing: 10) {
             if let title {
                 Label {
-                    Text(title).font(.headline)
+                    Text(LocalizedStringKey(title)).font(.headline)
                 } icon: {
                     if let systemImage { Image(systemName: systemImage).foregroundStyle(.secondary) }
                 }
@@ -129,7 +129,7 @@ struct EmptyStateView: View {
     var body: some View {
         VStack(spacing: 12) {
             Image(systemName: systemImage).font(.system(size: 44, weight: .light)).foregroundStyle(.secondary)
-            Text(title).font(.title2.weight(.semibold))
+            Text(LocalizedStringKey(title)).font(.title2.weight(.semibold))
             Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 420)
             if let actionTitle, let action {
                 Button(actionTitle, action: action).buttonStyle(.borderedProminent).controlSize(.large).padding(.top, 4)

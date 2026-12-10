@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.wrc-9",
+  "name": "WRC 9 FIA World Rally Championship",
+  "version": "1.3.0",
+  "author": "Cell",
+  "summary": "Uses Wine 11 and DXMT with Retina scaling matched to the container, and selects desktop XInput to avoid a startup crash in the game's UWP input initialization.",
+  "useWhen": "WRC 9 opens CrashRpt or fails to initialize Direct3D.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1267540" },
+      { "executable": "WRC9.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt"],
+      "avoid": ["d3dmetal"],
+      "retryOnUpdate": true
+    },
+    "dllOverrides": {
+      "{windowsAppDirectory}\\UWP\\xinput1_3": "",
+      "gameoverlayrenderer64": "",
+      "nvapi64": "",
+      "nvapi": ""
+    },
+    "steam": {
+      "overlay": "disabled"
+    },
+    "environment": {
+      "set": {
+        "ROSETTA_ADVERTISE_AVX": "1"
+      }
+    },
+    "wine": {
+      "highResolution": true,
+      "nativeResolution": true,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "recoverInputOnFocus": true
+    }
+  }
+}

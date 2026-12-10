@@ -41,6 +41,10 @@ public struct PathTemplateContext {
         }
         if let gameDirectory { values["gameDir"] = gameDirectory.path }
         if let executableDirectory { values["exeDir"] = executableDirectory.path }
+        if let path = app?.windowsPath?.replacingOccurrences(of: "/", with: "\\"),
+           let separator = path.lastIndex(of: "\\") {
+            values["windowsAppDirectory"] = String(path[..<separator])
+        }
         if let pluginDirectory { values["pluginDir"] = pluginDirectory.path }
         if let steam = SteamIntegration.steamDirectory(in: container) { values["steamDir"] = steam.path }
         if let analysis = app?.analysis {
@@ -138,6 +142,7 @@ public enum IniEditor {
         }
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         let output = lines.joined(separator: newline)
+        guard output != text else { return false }
         guard let data = output.data(using: encoding) else { return false }
         try data.write(to: url, options: .atomic)
         return true

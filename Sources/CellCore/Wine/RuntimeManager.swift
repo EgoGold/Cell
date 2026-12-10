@@ -60,7 +60,7 @@ public final class RuntimeManager: @unchecked Sendable {
 
     /// Best engine for a new container: one that can run D3DMetal (CrossOver-based) wins, then the newest.
     public var recommendedRuntime: WineRuntime? {
-        runtimes.max { lhs, rhs in
+        runtimes.filter { $0.isAvailable(in: nil) }.max { lhs, rhs in
             func score(_ r: WineRuntime) -> Int {
                 (r.supportsD3DMetal == true ? 4 : 0) + (r.supportsDXMT == true ? 2 : 0) + (r.hasMono ? 1 : 0)
             }
@@ -91,6 +91,16 @@ public final class RuntimeManager: @unchecked Sendable {
                                         origin: .catalog, originDescription: entry.url.absoluteString)
         if let d3dmetal = entry.supportsD3DMetal { runtime.supportsD3DMetal = d3dmetal }
         if let dxmt = entry.supportsDXMT { runtime.supportsDXMT = dxmt }
+        if entry.id == Catalog.horizonWine.id {
+            runtime.version = "11.0"
+            if WineEnvironment.gstreamerFolder(runtime: runtime) == nil,
+               let donor = runtimes.compactMap(WineEnvironment.gstreamerFolder).first {
+                let framework = donor.deletingLastPathComponent().deletingLastPathComponent()
+                try FileOps.cloneItem(at: framework, to: runtime.directory.appendingPathComponent("Frameworks/GStreamer.framework"))
+                runtime.extraLibraryPaths = ["Frameworks"]
+                runtime.extraFrameworkPaths = ["Frameworks"]
+            }
+        }
         try JSONStore.save(runtime, to: runtime.metadataURL)
         try? FileManager.default.removeItem(at: archive)
         reload()
@@ -181,21 +191,31 @@ public final class RuntimeManager: @unchecked Sendable {
 
     // MARK: Flavors
 
+    private func overlayComponent(for runtime: WineRuntime, backend: GraphicsBackend, components: ComponentManager, for32Bit: Bool) -> GraphicsComponent? {
+        guard backend.usesEngineOverlay, let kind = backend.componentKind else { return nil }
+        guard let component = components.best(kind, for: runtime, for32Bit: for32Bit) else { return nil }
+        if runtime.baseBackend == backend {
+            guard kind == .d3dmetal,
+                  let bundledVersion = runtime.bundled(kind)?.version, !bundledVersion.isEmpty,
+                  LooseVersion(component.version) > LooseVersion(bundledVersion) else {
+                return nil
+            }
+        }
+        return component
+    }
+
     /// Root of the Wine installation to use for `backend` (base engine or an overlay flavor).
     public func flavorRoot(for runtime: WineRuntime, backend: GraphicsBackend, components: ComponentManager, for32Bit: Bool = false) throws -> URL {
         guard backend.usesEngineOverlay, let kind = backend.componentKind else { return runtime.wineRoot }
-        if runtime.baseBackend == backend { return runtime.wineRoot }
-        guard let component = components.best(kind, for: runtime, for32Bit: for32Bit) else {
-            if runtime.bundled(kind) != nil { return runtime.wineRoot }
-            throw RuntimeError.notInstalled(backend.displayName)
+        if let component = overlayComponent(for: runtime, backend: backend, components: components, for32Bit: for32Bit) {
+            return try ensureFlavor(runtime: runtime, component: component)
         }
-        return try ensureFlavor(runtime: runtime, component: component)
+        if runtime.baseBackend == backend || runtime.bundled(kind) != nil { return runtime.wineRoot }
+        throw RuntimeError.notInstalled(backend.displayName)
     }
 
     public func flavorKey(for runtime: WineRuntime, backend: GraphicsBackend, components: ComponentManager, for32Bit: Bool = false) -> String {
-        guard backend.usesEngineOverlay, backend != runtime.baseBackend, let kind = backend.componentKind,
-              let component = components.best(kind, for: runtime, for32Bit: for32Bit) else { return "base" }
-        return component.id
+        overlayComponent(for: runtime, backend: backend, components: components, for32Bit: for32Bit)?.id ?? "base"
     }
 
     private struct FlavorMarker: Codable, Equatable {
@@ -320,8 +340,10 @@ public final class RuntimeManager: @unchecked Sendable {
         // <X>.app/Contents/SharedSupport/wine -> <X>.app/Contents/Frameworks
         let contents = wineRoot.deletingLastPathComponent().deletingLastPathComponent()
         let frameworks = contents.appendingPathComponent("Frameworks", isDirectory: true)
-        guard contents.lastPathComponent == "Contents", FileOps.isDirectory(frameworks) else { return nil }
-        return frameworks
+        if contents.lastPathComponent == "Contents", FileOps.isDirectory(frameworks) { return frameworks }
+        // Highball archives have engine/ and frameworks/ side by side.
+        let sibling = wineRoot.deletingLastPathComponent().appendingPathComponent("frameworks", isDirectory: true)
+        return wineRoot.lastPathComponent == "engine" && FileOps.isDirectory(sibling) ? sibling : nil
     }
 
     public static func inspect(wineRoot: URL) -> EngineInfo {

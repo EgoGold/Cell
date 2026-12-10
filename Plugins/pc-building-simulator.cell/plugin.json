@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.pc-building-simulator",
+  "name": "PC Building Simulator",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs PC Building Simulator (Unity Direct3D 11) on Wine 11 + DXMT at point resolution (1470x956) with borderless fullscreen for smooth frame rates.",
+  "useWhen": "PC Building Simulator runs slowly under D3DMetal or Retina rendering.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "621060" },
+      { "executable": "PCBS.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "preferBorderlessFullscreen": true
+    }
+  }
+}

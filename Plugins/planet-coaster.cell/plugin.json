@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.planet-coaster",
+  "name": "Planet Coaster",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Planet Coaster on Wine 11 with DXMT and Windows 10 compatibility mode.",
+  "useWhen": "Planet Coaster fails to start or exits before opening its window.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "493340" },
+      { "executable": "PlanetCoaster.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": {
+      "minimumWineVersion": "11.0",
+      "prefer": ["bundled-dxmt"]
+    },
+    "graphics": {
+      "prefer": ["dxmt", "d3dmetal"]
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "windowsVersion": "win10"
+    }
+  }
+}

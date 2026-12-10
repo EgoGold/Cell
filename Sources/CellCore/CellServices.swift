@@ -23,6 +23,7 @@ public final class CellServices: @unchecked Sendable {
         components = ComponentManager()
         plugins = PluginManager()
         settings = CellSettings.load()
+        AudioOutputSwitcher.syncMarkerFile(enabled: settings.autoSwitchAudioOutput)
     }
 
     public func reloadAll() {
@@ -31,6 +32,7 @@ public final class CellServices: @unchecked Sendable {
         components.reload()
         plugins.reload()
         settings = CellSettings.load()
+        AudioOutputSwitcher.syncMarkerFile(enabled: settings.autoSwitchAudioOutput)
         verifier.reload()
         virtualMachines.reload()
     }
@@ -59,6 +61,7 @@ public final class CellServices: @unchecked Sendable {
         change(&updated)
         try updated.save()
         settings = updated
+        AudioOutputSwitcher.syncMarkerFile(enabled: updated.autoSwitchAudioOutput)
     }
 
     // MARK: Containers
@@ -148,10 +151,14 @@ public final class CellServices: @unchecked Sendable {
         return app
     }
 
+    private let discoveryLock = NSLock()
+
     /// Finds programs installed into the container (Start Menu shortcuts) and Steam games; adds new ones.
     @discardableResult
     public func discoverApps(in container: Container) throws -> [AppEntry] {
         guard container.platform == .windows, container.isInitialized else { return [] }
+        discoveryLock.lock()
+        defer { discoveryLock.unlock() }
         var added: [AppEntry] = []
         let mapper = WinePathMapper(prefix: container.prefixURL)
         // Apps analysed by an older analyzer are read again (e.g. their Unreal version decides the graphics engine).
@@ -161,6 +168,7 @@ public final class CellServices: @unchecked Sendable {
         }
         // Games Steam has uninstalled leave the library too (only when Steam's library can be read).
         if SteamIntegration.isInstalled(in: container) {
+            SteamIntegration.restorePutBackGames(in: container)
             let installed = Set(SteamIntegration.installedGames(in: container).map(\.appID))
             // A library that reads as empty is more likely out of reach (a disk not connected) than emptied: keep Home.
             if !installed.isEmpty {
@@ -171,9 +179,21 @@ public final class CellServices: @unchecked Sendable {
             }
             }
         }
+        // Remove standalone apps installed inside C:\ whose executable is gone (e.g. uninstalled via their own app).
+        let driveCPath = container.driveC.standardizedFileURL.path + "/"
+        for app in library.apps(in: container.id) where app.kind == .windowsExecutable {
+            guard let windowsPath = app.windowsPath,
+                  let unix = mapper.unixURL(forWindowsPath: windowsPath),
+                  unix.standardizedFileURL.path.hasPrefix(driveCPath),
+                  !FileManager.default.fileExists(atPath: unix.path) else { continue }
+            if let shortcut = app.shortcutPath { ShortcutBuilder.removeShortcut(at: shortcut) }
+            try? library.remove(app)
+        }
         let existing = library.apps(in: container.id)
         var knownPaths = Set(existing.compactMap { $0.windowsPath?.lowercased() })
-        let knownSteamIDs = Set(existing.compactMap(\.steamAppID))
+        let knownSteamApps = Dictionary(existing.filter { $0.kind == .steamGame }.compactMap { app in
+            app.steamAppID.map { ($0, app) }
+        }, uniquingKeysWith: { first, _ in first })
 
         // Steam client.
         if let steamPath = SteamIntegration.steamWindowsPath(in: container), !existing.contains(where: { $0.kind == .steamClient }),
@@ -183,7 +203,7 @@ public final class CellServices: @unchecked Sendable {
         }
 
         // Start Menu shortcuts.
-        let skipWords = ["uninstall", "unins0", "remove", "readme", "read me", "manual", "help", "support", "website", "eula",
+        let skipWords = ["uninstall", "unins0", "uninst", "卸载", "卸載", "remove", "readme", "read me", "manual", "help", "support", "website", "eula",
                          "license", "release notes", "changelog", "documentation", "report", "repair", "update", "config"]
         var lnkFiles: [URL] = []
         var roots = [container.driveC.appendingPathComponent("ProgramData/Microsoft/Windows/Start Menu/Programs"),
@@ -218,9 +238,14 @@ public final class CellServices: @unchecked Sendable {
         }
 
         // Steam games.
-        for game in SteamIntegration.installedGames(in: container) where !knownSteamIDs.contains(game.appID) && game.isFullyInstalled {
-            var app = AppEntry(containerID: container.id, name: game.name, kind: .steamGame, source: .steam, steamAppID: game.appID)
+        var visitedSteamIDs: Set<String> = []
+        for game in SteamIntegration.installedGames(in: container) where game.isFullyInstalled {
+            let known = knownSteamApps[game.appID]
+            guard known?.windowsPath == nil, !visitedSteamIDs.contains(game.appID) else { continue }
             let executable = SteamIntegration.mainExecutable(in: game.installDirectory, gameName: game.name)
+            if known != nil && executable == nil { continue }
+            visitedSteamIDs.insert(game.appID)
+            var app = known ?? AppEntry(containerID: container.id, name: game.name, kind: .steamGame, source: .steam, steamAppID: game.appID)
             if let executable {
                 app.windowsPath = mapper.windowsPath(for: executable)
                 var analysis = AppAnalyzer.analyze(executable: executable)
@@ -419,6 +444,33 @@ public final class CellServices: @unchecked Sendable {
                                                   .deleteKey(.currentUser, "Software\\\(client)")], container: current, runtime: runtime)
         }
         status?("Installing Microsoft Edge WebView2 (about three minutes)…")
+        // Temporarily pin direct physical-interface CDN IPs so TUN fake-IP proxies don't stall Wine WinHTTP's 140 MB fetch.
+        let manualHosts = Set(current.settings.hostRewrites.rules.keys.compactMap(HostRewrites.normalizedName))
+        let cdnHosts = WebView2.downloadCDNHosts.filter { !manualHosts.contains($0.lowercased()) }
+        var cdnOverrides: [String: String] = [:]
+        await withTaskGroup(of: (String, String?).self) { group in
+            for host in cdnHosts {
+                group.addTask {
+                    (host, await SteamNetworkOptimizer.resolveFastestDirectIPv4(for: host, port: 80))
+                }
+            }
+            for await (host, ip) in group {
+                if let ip { cdnOverrides[host] = ip }
+            }
+        }
+        let state = library.state(for: current)
+        let existingAuto = current.settings.steamAutoBestHost ? state.steamAutoHostRules : [:]
+        let existingDirect = current.settings.steamAutoBestHost ? Set(state.steamAutoHostDirectHosts) : []
+        if !cdnOverrides.isEmpty {
+            var mergedAuto = existingAuto
+            for (host, ip) in cdnOverrides { mergedAuto[host] = ip }
+            try? current.settings.hostRewrites.write(for: current, autoRules: mergedAuto, directHosts: existingDirect.union(cdnOverrides.keys))
+        }
+        defer {
+            if !cdnOverrides.isEmpty {
+                try? current.settings.hostRewrites.write(for: current, autoRules: existingAuto, directHosts: existingDirect)
+            }
+        }
         try await launcher.runExecutable(file, in: current, arguments: ["/silent", "/install"], status: nil, control: control)
         guard WebView2.isReady(in: current) else {
             let found = WebView2.installedVersion(in: current).map { "version \($0) was installed instead of \(WebView2.workingMajorVersion)" } ?? "nothing was installed"
@@ -449,8 +501,23 @@ public final class CellServices: @unchecked Sendable {
         status?("Downloading the Epic Games Launcher…")
         _ = try await Downloader.download(KnownInstallers.epicLauncherMSI, to: file, title: "Epic Games Launcher", progress: progress)
         status?("Installing the Epic Games Launcher…")
-        try await launcher.runExecutable(file, in: library.container(id: container.id) ?? container, arguments: ["/qb", "/norestart"],
-                                         status: status, control: control)
+        let result = try await launcher.runExecutable(
+            file,
+            in: library.container(id: container.id) ?? container,
+            arguments: ["/qb", "/norestart"],
+            extraDllOverrides: "mscoree=d",
+            status: status,
+            control: control
+        )
+        let rebootRequired: Int32 = 3010
+        let acceptedStatuses: Set<Int32> = [0, rebootRequired, rebootRequired & 0xFF]
+        guard acceptedStatuses.contains(result.status) else {
+            try? FileManager.default.removeItem(at: file)
+            throw LaunchError.unsupported(
+                "Epic Games Launcher",
+                "The Epic Games Launcher installer exited with code \(result.status). See the installer log in Cell for details."
+            )
+        }
         try? FileManager.default.removeItem(at: file)
         _ = try discoverApps(in: library.container(id: container.id) ?? container)
     }
@@ -467,6 +534,10 @@ public final class CellServices: @unchecked Sendable {
     /// Microsoft's Visual C++ runtime files the newest programs need, checked in both Windows folders.
     static let visualCppFiles = ["msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll"]
 
+    static func hasVersionedVisualCppFiles(_ files: [String], in directory: URL) -> Bool {
+        files.allSatisfy { PEFile(url: directory.appendingPathComponent($0))?.versionStrings()["FileVersion"] != nil }
+    }
+
     /// Whether the Visual C++ runtime has to be (re)installed: one of Microsoft's files is missing from a Windows folder
     /// (or isn't Microsoft's: Wine's own copies carry no version).
     public static func visualCppNeedsInstall(_ container: Container) -> Bool {
@@ -474,14 +545,13 @@ public final class CellServices: @unchecked Sendable {
         let windows = container.driveC.appendingPathComponent("windows")
         var checks: [(String, [String])] = [("system32", visualCppFiles + ["vcruntime140_1.dll"])]
         if FileOps.isDirectory(windows.appendingPathComponent("syswow64")) { checks.append(("syswow64", visualCppFiles)) }
-        for (folder, files) in checks {
-            for file in files {
-                let url = windows.appendingPathComponent("\(folder)/\(file)")
-                guard let pe = PEFile(url: url) else { return true }
-                if pe.versionStrings()["FileVersion"] == nil { return true }
-            }
+        return checks.contains { folder, files in
+            !hasVersionedVisualCppFiles(files, in: windows.appendingPathComponent(folder))
         }
-        return false
+    }
+
+    public static func hasVisualCppRuntimes(_ container: Container) -> Bool {
+        container.platform == .windows && container.isInitialized && !visualCppNeedsInstall(container)
     }
 
     /// Installs Visual C++ when its files aren't Microsoft's (see visualCppNeedsInstall).
@@ -493,13 +563,35 @@ public final class CellServices: @unchecked Sendable {
 
     public func installVisualCppRuntimes(in container: Container, status: Launcher.StatusHandler? = nil) async throws {
         try await repairDotNetIfNeeded(in: container, status: status)
+        // The Wine process can report only the low byte of a Windows exit code.
+        let alreadyInstalled: Int32 = 1638
+        let rebootRequired: Int32 = 3010
+        let acceptedStatuses: Set<Int32> = [0, alreadyInstalled, alreadyInstalled & 0xFF, rebootRequired, rebootRequired & 0xFF]
         for url in [Catalog.vcRedistX64URL, Catalog.vcRedistX86URL] {
             let file = CellPaths.downloads.appendingPathComponent(url.lastPathComponent)
             status?("Downloading \(url.lastPathComponent)…")
             _ = try await Downloader.download(url, to: file, title: "Microsoft Visual C++ (\(url.lastPathComponent))")
-            try await launcher.runExecutable(file, in: library.container(id: container.id) ?? container,
-                                             arguments: ["/install", "/quiet", "/norestart"], status: status)
-            try? FileManager.default.removeItem(at: file)
+            defer { try? FileManager.default.removeItem(at: file) }
+
+            let current = library.container(id: container.id) ?? container
+            let result = try await launcher.runExecutable(file, in: current,
+                                                          arguments: ["/install", "/quiet", "/norestart"], status: status)
+            let finalStatus: Int32
+            if (result.status == alreadyInstalled || result.status == (alreadyInstalled & 0xFF)), Self.visualCppNeedsInstall(current) {
+                status?("Repairing Microsoft Visual C++ (\(url.lastPathComponent))…")
+                finalStatus = try await launcher.runExecutable(file, in: current,
+                                                               arguments: ["/repair", "/quiet", "/norestart"], status: status).status
+            } else {
+                finalStatus = result.status
+            }
+            guard acceptedStatuses.contains(finalStatus) else {
+                throw LaunchError.unsupported("Microsoft Visual C++", "\(url.lastPathComponent) exited with code \(finalStatus). See the installer log in Cell for details.")
+            }
+        }
+
+        let current = library.container(id: container.id) ?? container
+        guard Self.hasVisualCppRuntimes(current) else {
+            throw LaunchError.unsupported("Microsoft Visual C++", "Required Microsoft Visual C++ runtime DLLs are still missing in “\(current.name)”.")
         }
     }
 

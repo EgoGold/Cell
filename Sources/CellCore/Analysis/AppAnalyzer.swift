@@ -8,7 +8,9 @@ public enum AppAnalyzer {
     /// 4: Godot's version and renderer.
     /// 5: Chromium-based helper programs (blurry pages in apps such as QQ Music).
     /// 6: dynamically loaded Source renderers and Unity's Direct3D 11 renderer.
-    public static let revision = 6
+    /// 7: Unreal shipping binaries that reuse the stub launcher's filename.
+    /// 8: D3D12-REDIST Agility SDK folder detection.
+    public static let revision = 8
 
     /// Resolve against the current prefix. Analysis contains a cache, not a durable installation path.
     public static func executable(for app: AppEntry, in container: Container) -> URL? {
@@ -64,9 +66,10 @@ public enum AppAnalyzer {
         detectEngine(executable: target, stub: url, directory: target.deletingLastPathComponent(), root: gameRoot,
                      baseName: baseName, pe: pe, analysis: &analysis)
 
-        // Direct3D 12 Agility SDK folder (Unity 2021+, many D3D12 titles).
+        // Direct3D 12 Agility SDK folder (Unity 2021+, Rockstar Enhanced, many D3D12 titles).
         for dir in Set([directory, target.deletingLastPathComponent(), gameRoot]) {
-            if fm.fileExists(atPath: dir.appendingPathComponent("D3D12/D3D12Core.dll").path) {
+            if fm.fileExists(atPath: dir.appendingPathComponent("D3D12/D3D12Core.dll").path)
+                || fm.fileExists(atPath: dir.appendingPathComponent("D3D12-REDIST/D3D12Core.dll").path) {
                 analysis.hasD3D12AgilitySDK = true
             }
         }
@@ -278,18 +281,35 @@ public enum AppAnalyzer {
 
     // MARK: - Helpers
 
-    /// `<root>/<Project>/Binaries/Win64/<Project>-Win64-Shipping.exe` next to a stub launcher.
+    /// `<root>/<Project>/Binaries/Win64/<Project>-Win64-Shipping.exe` (or `<stubName>`) next to a stub launcher.
     public static func unrealShippingExecutable(near stub: URL) -> URL? {
         let name = stub.lastPathComponent.lowercased()
         if name.contains("-shipping") { return nil }
+        let parentComponents = stub.deletingLastPathComponent().pathComponents.map { $0.lowercased() }
+        if parentComponents.count >= 2,
+           parentComponents[parentComponents.count - 2] == "binaries",
+           parentComponents[parentComponents.count - 1] == "win64" {
+            return nil
+        }
         let root = stub.deletingLastPathComponent()
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else { return nil }
+        let stubSize = FileOps.fileSize(stub) ?? 0
         for child in children where FileOps.isDirectory(child) {
             let binaries = child.appendingPathComponent("Binaries/Win64", isDirectory: true)
             guard let files = try? fm.contentsOfDirectory(atPath: binaries.path) else { continue }
             if let shipping = files.first(where: { $0.lowercased().hasSuffix("-win64-shipping.exe") }) {
                 return binaries.appendingPathComponent(shipping)
+            }
+        }
+        for child in children where FileOps.isDirectory(child) {
+            let binaries = child.appendingPathComponent("Binaries/Win64", isDirectory: true)
+            guard let files = try? fm.contentsOfDirectory(atPath: binaries.path) else { continue }
+            if let sameName = files.first(where: { $0.caseInsensitiveCompare(stub.lastPathComponent) == .orderedSame }) {
+                let candidate = binaries.appendingPathComponent(sameName)
+                if let size = FileOps.fileSize(candidate), size > stubSize, size >= 1_048_576 {
+                    return candidate
+                }
             }
         }
         return nil
@@ -349,11 +369,13 @@ public enum AppAnalyzer {
             previous = character
         }
         let lower = spaced.lowercased()
-        let pattern = #"(^|[^a-z])(setup|install|installer|unins\d*|uninstall|vc_?redist|dxsetup|dotnetfx|ndp\d+)([^a-z]|$)"#
+        let pattern = #"(^|[^a-z])(setup|install|installer|unins\d*|uninst\w*|uninstall|vc_?redist|dxsetup|dotnetfx|ndp\d+)([^a-z]|$)"#
         if lower.range(of: pattern, options: .regularExpression) != nil { return true }
         if lower.hasSuffix(".msi") { return true }
+        if name.contains("卸载") || name.contains("卸載") { return true }
         if let description = description?.lowercased(),
-           description.contains("setup") || description.contains("installer") || description.contains("uninstall") {
+           description.contains("setup") || description.contains("installer") || description.contains("uninstall")
+            || description.contains("卸载") || description.contains("卸載") {
             return true
         }
         return false

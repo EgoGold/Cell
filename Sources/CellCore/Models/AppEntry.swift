@@ -84,9 +84,33 @@ public struct AppEntry: Codable, Identifiable, Hashable, Sendable {
         return windowsPath.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map(String.init)
     }
 
+    /// Desktop game store launchers (Steam, Epic, EA, GOG, Battle.net, Ubisoft, Riot) should be treated as
+    /// desktop apps (smooth trackpad scrolling, VSync, native DPI) rather than fullscreen games.
+    public var isLauncherApp: Bool {
+        if kind == .steamClient { return true }
+        guard let exe = executableName?.lowercased() else { return false }
+        return Self.launcherExecutables.contains(exe)
+    }
+
+    private static let launcherExecutables: Set<String> = [
+        "steam.exe",
+        "epicgameslauncher.exe",
+        "epicwebhelper.exe",
+        "eadesktop.exe",
+        "ealauncher.exe",
+        "origin.exe",
+        "galaxyclient.exe",
+        "battle.net.exe",
+        "upc.exe",
+        "ubisoftconnect.exe",
+        "riotclientservices.exe",
+        "riotclientux.exe",
+    ]
+
     /// Games get game-friendly defaults (notched scrolling, display capture).
     public var isGame: Bool {
         if let explicit = settings.isGame { return explicit }
+        if isLauncherApp { return false }
         switch kind {
         case .steamGame: return true
         case .steamClient: return false
@@ -114,6 +138,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
     /// nil = the container's "native resolution for games" setting.
     public var nativeResolution: Bool? = nil
     public var startFullscreen: Bool? = nil
+    public var pauseInBackground: Bool = false
+    public var verticalSync: Bool? = nil
     public var mouseWarp: MouseWarpMode? = nil
     public var cursorCapture: CursorCaptureMethod? = nil
     public var lockWindowWhenCaptured: Bool? = nil
@@ -141,6 +167,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         captureDisplays = c.value(.captureDisplays, default: d.captureDisplays)
         nativeResolution = c.value(.nativeResolution, default: d.nativeResolution)
         startFullscreen = c.value(.startFullscreen, default: d.startFullscreen)
+        pauseInBackground = c.value(.pauseInBackground, default: d.pauseInBackground)
+        verticalSync = c.value(.verticalSync, default: d.verticalSync)
         mouseWarp = c.value(.mouseWarp, default: d.mouseWarp)
         cursorCapture = c.value(.cursorCapture, default: d.cursorCapture)
         lockWindowWhenCaptured = c.value(.lockWindowWhenCaptured, default: d.lockWindowWhenCaptured)
@@ -163,6 +191,7 @@ public struct LearnedCompat: Codable, Hashable, Sendable {
     public var failedBackends: [GraphicsBackend] = []
     /// "runtimeID|backend" pairs that crashed on start.
     public var failedCombinations: [String] = []
+    var graphicsFailureProfile: String?
     public var lastBackend: GraphicsBackend?
     public var lastExitCode: Int32?
     public var lastSessionLength: TimeInterval?
@@ -181,6 +210,7 @@ public struct LearnedCompat: Codable, Hashable, Sendable {
         workingRuntimeID = c.value(.workingRuntimeID, default: nil)
         failedBackends = c.value(.failedBackends, default: [])
         failedCombinations = c.value(.failedCombinations, default: [])
+        graphicsFailureProfile = c.value(.graphicsFailureProfile, default: nil)
         lastBackend = c.value(.lastBackend, default: nil)
         lastExitCode = c.value(.lastExitCode, default: nil)
         lastSessionLength = c.value(.lastSessionLength, default: nil)
@@ -195,6 +225,22 @@ public struct LearnedCompat: Codable, Hashable, Sendable {
             let parts = combination.split(separator: "|", maxSplits: 1).map(String.init)
             return parts.count == 2 && parts[0] == runtimeID ? GraphicsBackend(rawValue: parts[1]) : nil
         }
+    }
+
+    func failedBackends(on runtimeID: String, profile: String?) -> [GraphicsBackend] {
+        guard graphicsFailureProfile == profile else { return [] }
+        return failedBackends(on: runtimeID)
+    }
+
+    mutating func recordGraphicsFailure(runtimeID: String, backend: GraphicsBackend, profile: String?) {
+        if graphicsFailureProfile != profile {
+            graphicsFailureProfile = profile
+            failedBackends = []
+            failedCombinations = []
+        }
+        let combination = "\(runtimeID)|\(backend.rawValue)"
+        if !failedCombinations.contains(combination) { failedCombinations.append(combination) }
+        if !failedBackends.contains(backend) { failedBackends.append(backend) }
     }
 
     /// Engines on which every tried backend crashed.

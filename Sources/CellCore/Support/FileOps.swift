@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import Darwin
 
 public enum FileOpsError: LocalizedError {
@@ -200,8 +201,13 @@ public enum FileOps {
 
     /// SHA-256 of a file, hex encoded.
     public static func sha256(of url: URL) throws -> String {
-        let result = try ProcessRunner.runChecked(URL(fileURLWithPath: "/usr/bin/shasum"), arguments: ["-a", "256", url.path], timeout: 600)
-        return String(result.stdout.prefix(64))
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var digest = SHA256()
+        while let bytes = try handle.read(upToCount: 1024 * 1024), !bytes.isEmpty {
+            digest.update(data: bytes)
+        }
+        return digest.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Searches a binary file for an ASCII token, case-insensitively (bounded to `limit` bytes).

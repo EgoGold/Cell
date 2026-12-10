@@ -19,10 +19,10 @@ public struct UninstallPlan: Sendable {
 
     public var explanation: String {
         switch method {
-        case .steam: return "Cell moves the game's folder to the Trash and removes Steam's record of it, without opening Steam. Saved games stay. If Steam is open, it shows the game as not installed after you restart it."
-        case .uninstaller(_, let name): return "Runs the uninstaller of “\(name)”, then removes it from Cell."
-        case .trashFolder(let folder): return "No uninstaller was found, so Cell moves the folder “\(folder.lastPathComponent)” to the Trash (you can put it back from there) and removes the app."
-        case .removeEntry: return "Cell removes the app from its library. Its files stay in the container."
+        case .steam: return "Moves the game to the Trash. Saved games stay."
+        case .uninstaller(_, let name): return "Runs “\(name)”’s uninstaller and removes it from Cell."
+        case .trashFolder(let folder): return "Moves “\(folder.lastPathComponent)” to the Trash and removes it from Cell."
+        case .removeEntry: return "Removes this app from Cell."
         }
     }
 }
@@ -33,6 +33,8 @@ public struct UninstallEntry: Hashable, Sendable {
     public var displayName: String
     /// Folder the program installed into (Windows path, lowercase), when known.
     public var folder: String?
+    /// Executable invoked by `UninstallString`, when one can be parsed.
+    public var uninstallExecutable: String? = nil
 }
 
 extension CellServices {
@@ -44,17 +46,18 @@ extension CellServices {
             for path in hive.keyOrder where path.lowercased().hasPrefix(root.lowercased()) {
                 let key = String(path.dropFirst(root.count))
                 guard !key.isEmpty, !key.contains("\\"), let name = hive.value(path, "DisplayName"), !name.isEmpty,
-                      hive.value(path, "UninstallString") != nil else { continue }
+                      let command = hive.value(path, "UninstallString") else { continue }
+                let uninstallExe = Self.executablePath(in: command)
                 var folder = hive.value(path, "InstallLocation").map(Self.normalizedFolder)
                 if folder == nil || folder?.isEmpty == true {
-                    for candidate in [hive.value(path, "DisplayIcon"), hive.value(path, "UninstallString")].compactMap({ $0 }) {
+                    for candidate in [hive.value(path, "DisplayIcon"), command].compactMap({ $0 }) {
                         if let executable = Self.executablePath(in: candidate), !executable.lowercased().contains("msiexec") {
                             folder = Self.normalizedFolder(String(executable[..<(executable.lastIndex(of: "\\") ?? executable.endIndex)]))
                             break
                         }
                     }
                 }
-                entries.append(UninstallEntry(key: key, displayName: name, folder: folder))
+                entries.append(UninstallEntry(key: key, displayName: name, folder: folder, uninstallExecutable: uninstallExe))
             }
         }
         return entries
@@ -63,17 +66,28 @@ extension CellServices {
     /// What uninstalling `app` will do.
     public func uninstallPlan(for app: AppEntry) -> UninstallPlan {
         if app.kind == .steamGame, let id = app.steamAppID { return UninstallPlan(method: .steam(appID: id)) }
-        guard let container = library.container(id: app.containerID), let path = app.windowsPath?.lowercased(),
-              let slash = path.lastIndex(of: "\\") else { return UninstallPlan(method: .removeEntry) }
+        guard let container = library.container(id: app.containerID), let rawPath = app.windowsPath,
+              let slash = rawPath.lastIndex(of: "\\") else { return UninstallPlan(method: .removeEntry) }
+        let path = rawPath.lowercased()
         let folder = String(path[..<slash])
-        let matching = uninstallEntries(in: container).filter { entry in
-            guard let installed = entry.folder, !installed.isEmpty else { return false }
-            return folder == installed || folder.hasPrefix(installed + "\\")
+        let mapper = WinePathMapper(prefix: container.prefixURL)
+        let appExists = mapper.unixURL(forWindowsPath: rawPath).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        if appExists {
+            let matching = uninstallEntries(in: container).filter { entry in
+                guard let installed = entry.folder, !installed.isEmpty else { return false }
+                guard folder == installed || folder.hasPrefix(installed + "\\") else { return false }
+                if let uninstExe = entry.uninstallExecutable {
+                    if uninstExe.lowercased().contains("msiexec") { return true }
+                    return mapper.unixURL(forWindowsPath: uninstExe).map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                }
+                return true
+            }
+            if let best = matching.max(by: { ($0.folder?.count ?? 0) < ($1.folder?.count ?? 0) }) {
+                return UninstallPlan(method: .uninstaller(key: best.key, name: best.displayName))
+            }
         }
-        if let best = matching.max(by: { ($0.folder?.count ?? 0) < ($1.folder?.count ?? 0) }) {
-            return UninstallPlan(method: .uninstaller(key: best.key, name: best.displayName))
-        }
-        if let unix = WinePathMapper(prefix: container.prefixURL).unixURL(forWindowsPath: String(app.windowsPath![..<app.windowsPath!.lastIndex(of: "\\")!])),
+        if let unix = mapper.unixURL(forWindowsPath: String(rawPath[..<slash])),
+           FileManager.default.fileExists(atPath: unix.path),
            Self.isSafeToTrash(unix, container: container) {
             return UninstallPlan(method: .trashFolder(unix))
         }
@@ -86,15 +100,20 @@ extension CellServices {
         let plan = uninstallPlan(for: app)
         switch plan.method {
         case .steam(let id):
-            // What Steam's own uninstall does to the disk: the game's folder and its record (appmanifest) go. Steam
-            // isn't started for it (that could take a minute, or start it on another engine).
+            // Keep a manifest backup inside the game folder so putting it back from the Trash restores it on refresh.
             let fm = FileManager.default
             for game in SteamIntegration.installedGames(in: container, includingPartial: true) where game.appID == id {
                 let steamapps = game.libraryRoot.appendingPathComponent("steamapps")
+                let manifest = steamapps.appendingPathComponent("appmanifest_\(id).acf")
                 if fm.fileExists(atPath: game.installDirectory.path), game.installDirectory.deletingLastPathComponent().lastPathComponent == "common" {
+                    let backup = game.installDirectory.appendingPathComponent(SteamIntegration.restoredManifestFileName)
+                    if fm.fileExists(atPath: manifest.path) {
+                        try? fm.removeItem(at: backup)
+                        try? fm.copyItem(at: manifest, to: backup)
+                    }
                     try fm.trashItem(at: game.installDirectory, resultingItemURL: nil)
                 }
-                try? fm.removeItem(at: steamapps.appendingPathComponent("appmanifest_\(id).acf"))
+                try? fm.removeItem(at: manifest)
                 for extra in ["downloading/\(id)", "temp/\(id)", "shadercache/\(id)"] {
                     try? fm.removeItem(at: steamapps.appendingPathComponent(extra))
                 }
@@ -104,12 +123,17 @@ extension CellServices {
             // Wine's own Add/Remove Programs tool runs the registered uninstall command.
             _ = try await WineCommands.run(["uninstaller", "--remove", key], container: container, runtime: runtime, timeout: 3600)
         case .trashFolder(let folder):
-            try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+            if FileManager.default.fileExists(atPath: folder.path) {
+                try FileManager.default.trashItem(at: folder, resultingItemURL: nil)
+            }
         case .removeEntry:
             break
         }
         if let shortcut = app.shortcutPath { ShortcutBuilder.removeShortcut(at: shortcut) }
         try library.remove(app)
+        if case .uninstaller = plan.method {
+            _ = try? discoverApps(in: container)
+        }
     }
 
     /// Folders that hold more than this one program are never deleted.

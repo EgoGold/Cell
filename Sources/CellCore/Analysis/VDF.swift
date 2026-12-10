@@ -47,6 +47,67 @@ public indirect enum VDFNode: Hashable {
         let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
         return parse(text)
     }
+
+    /// Updates string values directly inside a named top-level object, preserving unrelated text.
+    static func settingValues(_ values: [String: String], in section: String, of text: String) -> String? {
+        settingValues(values, in: [section], of: text)
+    }
+
+    /// Updates string values in an existing nested object, optionally creating its final section.
+    static func settingValues(_ values: [String: String], in path: [String], of text: String,
+                              createLast: Bool = false) -> String? {
+        var scalars = Array(text.unicodeScalars)
+        var parser = VDFParser(scalars)
+        guard let first = path.first, case .string(let name) = parser.nextToken(),
+              name.caseInsensitiveCompare(first) == .orderedSame,
+              case .open = parser.nextToken() else { return nil }
+        let newline = text.utf8.contains(13) ? "\r\n" : "\n"
+        let indentation = String(repeating: "\t", count: path.count)
+        for (index, section) in path.dropFirst().enumerated() {
+            guard parser.enterObject(named: section) else {
+                guard createLast, index == path.count - 2, parser.index > 0,
+                      scalars[parser.index - 1] == "}" else { return nil }
+                let indent = String(indentation.dropLast())
+                let contents = values.keys.sorted().map { "\(indentation)\(quoted($0))\t\t\(quoted(values[$0]!))\(newline)" }.joined()
+                let entry = "\(newline)\(indent)\(quoted(section))\(newline)\(indent){\(newline)\(contents)\(indent)}\(newline)"
+                scalars.insert(contentsOf: entry.unicodeScalars, at: parser.index - 1)
+                return String(String.UnicodeScalarView(scalars))
+            }
+        }
+        var changes: [(Range<Int>, String)] = []
+        var pending = values
+        while let token = parser.nextToken() {
+            if case .close = token {
+                let insertion = parser.index - 1
+                let extra = pending.keys.sorted().compactMap { key in
+                    pending[key].map { "\(indentation)\(quoted(key))\t\t\(quoted($0))\(newline)" }
+                }.joined()
+                if !extra.isEmpty { changes.append((insertion..<insertion, extra)) }
+                for (range, replacement) in changes.reversed() {
+                    scalars.replaceSubrange(range, with: replacement.unicodeScalars)
+                }
+                return String(String.UnicodeScalarView(scalars))
+            }
+            guard case .string(let key) = token else { return nil }
+            parser.skipWhitespaceAndComments()
+            let start = parser.index
+            switch parser.nextToken() {
+            case .string(let old):
+                if let requested = values.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }),
+                   let value = values[requested] {
+                    pending.removeValue(forKey: requested)
+                    if old != value { changes.append((start..<parser.index, quoted(value))) }
+                }
+            case .open: _ = parser.parseObjectBody()
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    private static func quoted(_ value: String) -> String {
+        "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
 }
 
 private struct VDFParser {
@@ -123,6 +184,20 @@ private struct VDFParser {
             }
         }
         return .object(pairs)
+    }
+
+    /// On a miss, leaves the cursor immediately after the closing brace of this object.
+    mutating func enterObject(named name: String) -> Bool {
+        while case .string(let key) = nextToken() {
+            switch nextToken() {
+            case .open:
+                if key.caseInsensitiveCompare(name) == .orderedSame { return true }
+                _ = parseObjectBody()
+            case .string: continue
+            default: return false
+            }
+        }
+        return false
     }
 
     mutating func parseRoot() -> VDFNode? {

@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.3.0--beta-orange?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-0.3.1--beta-orange?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/macOS-15.0%2B%20(Apple%20Silicon)-blue?style=flat-square" />
   <img alt="Language" src="https://img.shields.io/badge/Swift-6.0%20%2F%20SwiftUI-F05138?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-green?style=flat-square" />
@@ -70,10 +70,10 @@ Wine 在 Apple Silicon Mac 上运行 x86/x86-64 Windows 程序需要依赖 **Ros
 arch -x86_64 /usr/bin/true && echo "Rosetta 2 已安装"
 ```
 
-如果提示未安装或报错，执行以下命令即可一键安装：
+如果尚未安装，请在 Cell 的初始设置中选择**安装 Rosetta**，按 Apple 的提示操作。你也可以在终端执行：
 
 ```bash
-softwareupdate --install-rosetta --agree-to-license
+softwareupdate --install-rosetta
 ```
 
 ### 第二步：安装测试版（Beta）
@@ -89,14 +89,14 @@ softwareupdate --install-rosetta --agree-to-license
 由于 **D3DMetal** 属于 Apple 专有组件，Cell 不能直接内置或从网上下载。如需运行 DirectX 12 游戏，请按以下步骤获取：
 1. 使用免费 Apple ID 登录 [Apple Developer Downloads](https://developer.apple.com/download/all/)，搜索 **Game Porting Toolkit**。
 2. 将下载好的 Game Porting Toolkit `.dmg` 文件直接留在你的 **`~/Downloads`（下载）** 目录中（无需手动解压或挂载）。
-3. 首次启动 Cell 点击 **Set Up Everything** 时，Cell 会自动扫描 `~/Downloads` 下的 GPTK `.dmg`（或本机 CrossOver / Porting Kit / Whisky 已有引擎中的 D3DMetal）并完成导入。
+3. 在 Cell 中选择**运行设置**，Cell 会从下载文件夹导入 D3DMetal。导入成功后，可以删除原来的磁盘映像。
 4. 之后也可以随时在界面 **Engines → Import D3DMetal…** 中手动导入，或使用命令行：
    ```bash
    cell import-d3dmetal ~/Downloads/Game_Porting_Toolkit_*.dmg
    ```
 
 ### 第四步：首次配置与运行软件
-1. **一键配置**：首次打开 Cell 点击 **Set Up Everything**，等待 Wine、DXMT、默认容器、Steam 与基础运行库自动配置完成。
+1. 首次打开 Cell 后，选择**运行设置**，在 **Games & Apps** 兼容层中配置 Wine、DXMT、Steam 和基础运行库。
 2. **安装或运行 Windows 软件 / 游戏**：
    - **安装包**：直接将 `.exe` / `.msi` 拖入 Cell。
    - **导入文件夹**：点击顶部 **+ → Add App Folder…** 或将整个软件文件夹拖入容器，即可自动克隆至 `C:\Games\` 并识别主程序。

@@ -75,7 +75,7 @@ final class CompatibilityRegressionTests: XCTestCase {
         process.executable = directory + "EADesktop.exe"
         XCTAssertTrue(Launcher.blocksCompatibilityEngineSwitch(process))
         process.executable = #"C:\Games\EABackgroundService.exe"#
-        XCTAssertTrue(Launcher.blocksCompatibilityEngineSwitch(process))
+        XCTAssertFalse(Launcher.blocksCompatibilityEngineSwitch(process))
     }
 
     func testIronLungEngineProfileIsOptInAndScoped() throws {

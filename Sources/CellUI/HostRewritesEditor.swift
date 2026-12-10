@@ -10,6 +10,9 @@ struct HostRewritesEditor: View {
     @State private var target = ""
     @State private var checking = false
     @State private var message: String?
+    @State private var showOverrideCaution = false
+    @State private var conflictingHosts: [String] = []
+    @State private var pendingSave: HostRewrites?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -49,6 +52,14 @@ struct HostRewritesEditor: View {
         .padding(20)
         .frame(minWidth: 610, minHeight: 390)
         .onAppear { configuration = container.settings.hostRewrites }
+        .alert("Manual rules override Steam Auto Best-IP Scan", isPresented: $showOverrideCaution) {
+            Button("Cancel", role: .cancel) { pendingSave = nil }
+            Button("Save Anyway") {
+                if let pending = pendingSave { commitSave(pending) }
+            }
+        } message: {
+            Text("You have “Auto-scan best Steam host IPs” turned on. Saving manual rules for \(conflictingHosts.joined(separator: ", ")) will override the auto-scanner for those hosts.")
+        }
     }
 
     private func addRule() {
@@ -85,10 +96,31 @@ struct HostRewritesEditor: View {
                 next.rules[source] = target
                 configuration = try next.validated()
             }
+            let validated = try configuration.validated()
+            let current = model.container(container.id) ?? container
+            let conflicts = current.settings.steamAutoBestHost
+                ? SteamNetworkOptimizer.conflictingManualHosts(in: validated)
+                : []
+            if !conflicts.isEmpty {
+                pendingSave = validated
+                conflictingHosts = conflicts
+                showOverrideCaution = true
+                return
+            }
+            commitSave(validated)
+        } catch { message = error.localizedDescription }
+    }
+
+    private func commitSave(_ validated: HostRewrites) {
+        do {
             var updated = model.container(container.id) ?? container
-            updated.settings.hostRewrites = try configuration.validated()
-            try updated.settings.hostRewrites.write(for: updated)
+            updated.settings.hostRewrites = validated
+            let state = model.services.library.state(for: updated)
+            let autoRules = updated.settings.steamAutoBestHost ? state.steamAutoHostRules : [:]
+            let directHosts = updated.settings.steamAutoBestHost ? Set(state.steamAutoHostDirectHosts) : []
+            try updated.settings.hostRewrites.write(for: updated, autoRules: autoRules, directHosts: directHosts)
             try model.services.library.save(updated)
+            pendingSave = nil
             model.refresh()
             dismiss()
         } catch { message = error.localizedDescription }

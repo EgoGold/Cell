@@ -46,6 +46,7 @@ final class ServerRunningTests: XCTestCase {
         let lock = folder.appendingPathComponent("lock").path
         FileManager.default.createFile(atPath: lock, contents: Data())
         XCTAssertFalse(WineCommands.serverHoldsLock(lock), "a leftover lock file nobody holds")
+        XCTAssertNil(WineCommands.lockOwner(of: lock))
 
         // Another process takes the lock the way wineserver does (write lock on byte 0) and keeps it a while.
         let holder = Process()
@@ -57,5 +58,6 @@ final class ServerRunningTests: XCTestCase {
         defer { holder.terminate() }
         _ = output.fileHandleForReading.availableData      // waits for "locked"
         XCTAssertTrue(WineCommands.serverHoldsLock(lock), "a running server holds it")
+        XCTAssertEqual(WineCommands.lockOwner(of: lock), holder.processIdentifier)
     }
 }

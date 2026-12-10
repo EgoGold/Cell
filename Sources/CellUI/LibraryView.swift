@@ -30,7 +30,7 @@ struct LibraryView: View {
                     }
                 }
             }
-            .navigationTitle(title)
+            .navigationTitle(LocalizedStringKey(title))
             .navigationDestination(for: UUID.self) { id in
                 if let app = model.app(id) {
                     AppDetailView(model: model, appID: app.id)
@@ -257,18 +257,21 @@ struct LibraryToolbar: ToolbarContent {
     let addProgram: () -> Void
 
     var body: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                model.refreshLibrary()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+            .help("Refresh games and apps")
+
             Menu {
                 Button("Add Program or Installer…", systemImage: "plus.app", action: addProgram)
                 Button("Add App Folder…", systemImage: "folder.badge.plus") {
                     model.open(Panels.chooseFiles(title: "Choose the folder of a Windows app or game", allowFolders: true, allowFiles: false, multiple: true))
                 }
-                if let container = model.defaultContainer {
-                    if SteamIntegration.isInstalled(in: container) {
-                        Button("Look for New Steam Games", systemImage: "arrow.clockwise") { model.rescan(container) }
-                    } else {
-                        Button("Install Steam", systemImage: "gamecontroller") { model.installSteam(in: container) }
-                    }
+                if let container = model.defaultContainer, !SteamIntegration.isInstalled(in: container) {
+                    Button("Install Steam", systemImage: "gamecontroller") { model.installSteam(in: container) }
                 }
             } label: {
                 Label("Add", systemImage: "plus")

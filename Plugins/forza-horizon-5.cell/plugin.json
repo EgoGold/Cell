@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.forza-horizon-5",
+  "name": "Forza Horizon 5",
+  "version": "1.1.1",
+  "author": "Cell",
+  "priority": 10,
+  "summary": "Repairs Direct3D 12 and Xbox sign-in in the existing Steam layer.",
+  "useWhen": "The Steam version exits on launch, shows a blank sign-in dialog, or stalls before driving.",
+  "match": { "any": [{ "steamAppID": "1551360" }] },
+  "fixes": {
+    "graphics": { "prefer": ["d3dmetal"] },
+    "environment": { "set": {
+      "D3DM_VENDOR_ID": "4318",
+      "D3DM_DEVICE_ID": "10118",
+      "D3DM_DEVICE_DESCRIPTION": "NVIDIA GeForce RTX 4070"
+    } },
+    "wine": { "preferBorderlessFullscreen": false }
+  }
+}

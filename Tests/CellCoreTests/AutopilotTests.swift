@@ -40,6 +40,20 @@ final class AutopilotTests: XCTestCase {
                                               support: support([.d3dmetal, .dxmt, .wined3d]))
         XCTAssertEqual(decision.backend, .dxmt)
         XCTAssertEqual(decision.extraArguments, ["-force-d3d11"])
+
+        let d3dmetalUnity6 = BackendSelector.decide(analysis: analysis([.d3d11, .d3d12], engine: .unity, version: "6000.0.65f1"),
+                                                    support: support([.d3dmetal, .dxmt, .wined3d]),
+                                                    userOverride: .d3dmetal)
+        XCTAssertEqual(d3dmetalUnity6.backend, .d3dmetal)
+        XCTAssertEqual(d3dmetalUnity6.extraArguments, ["-force-d3d11"])
+
+        var wined3dFix = ResolvedFixes()
+        wined3dFix.preferBackends = [.wined3d]
+        let dx9Unity = BackendSelector.decide(analysis: analysis([.opengl], engine: .unity, version: "5.3.6p1"),
+                                              support: support([.d3dmetal, .wined3d], d3d11WineD3D: false),
+                                              fixes: wined3dFix)
+        XCTAssertEqual(dx9Unity.backend, .wined3d)
+        XCTAssertTrue(dx9Unity.extraArguments.isEmpty)
     }
 
     func testUnreal5PrefersD3DMetalAndUsesDX11Fallback() {
@@ -104,6 +118,16 @@ final class AutopilotTests: XCTestCase {
         let avoided = BackendSelector.decide(analysis: analysis([.d3d11]), support: support([.d3dmetal, .dxmt, .wined3d]), fixes: avoid)
         XCTAssertEqual(avoided.backend, .d3dmetal)
         XCTAssertEqual(avoided.fallbacks.last, .dxmt, "avoided backends stay as a last resort")
+    }
+
+    func testRequiresSystemTextSkipsDrawsOwnTextShortcut() {
+        var fixes = ResolvedFixes()
+        fixes.requiresSystemText = true
+        var app = AppEntry(containerID: UUID(), name: "ZUSI 3", kind: .steamGame, source: .steam)
+        app.steamAppID = "1040730"
+        let planner = LaunchPlanner(services: CellServices())
+        XCTAssertTrue(planner.drawsItsOwnText(app))
+        XCTAssertFalse(planner.drawsItsOwnText(app, fixes: fixes))
     }
 }
 
@@ -316,6 +340,20 @@ final class SupportTests: XCTestCase {
         XCTAssertEqual(list.first, "PingFang.ttc,PingFang SC")
         XCTAssertTrue(edits.contains { $0.name == "Microsoft YaHei" && $0.value == .string("PingFang SC") })
         XCTAssertTrue(edits.contains { $0.name == "MS Gothic" && $0.value == .string("Hiragino Sans") })
+    }
+
+    func testPrivatePingFangUsesBroadUnicodeCoverageWhenAvailable() {
+        let choices = [FontConfigurator.Choice(script: .simplifiedChinese, family: "PingFang SC", fileName: "PingFangUI.ttc")]
+        func links(_ file: String?) -> [String] {
+            let edits = FontConfigurator.registryEdits(primary: .simplifiedChinese, choices: choices, unicodeFile: file)
+            guard case .multiString(let names) = edits.first(where: { $0.name == "Arial" })?.value else { return [] }
+            return names
+        }
+        XCTAssertEqual(links(nil), ["PingFangUI.ttc,PingFang SC"])
+        let file = #filePath
+        XCTAssertEqual(links(file), [URL(fileURLWithPath: file).lastPathComponent + ",Arial Unicode MS"])
+        let edits = FontConfigurator.registryEdits(primary: .simplifiedChinese, choices: choices, unicodeFile: file)
+        XCTAssertEqual(edits.filter { $0.name == "Microsoft YaHei UI" && $0.value == .string("Arial Unicode MS") }.count, 2)
     }
 
     func testCatalogEntriesLookRight() {

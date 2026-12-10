@@ -2,11 +2,11 @@
   "schemaVersion": 1,
   "id": "dev.cell.app.epic-games-launcher",
   "name": "Epic Games Launcher",
-  "version": "1.0.0",
+  "version": "1.3.0",
   "author": "Cell",
-  "summary": "Starts the Epic Games Launcher without its prerequisites installer, which can't run in Wine and stops the launcher from opening.",
-  "useWhen": "The Epic Games Launcher doesn't open, or keeps trying to install prerequisites.",
-  "priority": 0,
+  "summary": "Starts the Epic Games Launcher with Direct3D 11 on DXMT and smooth scrolling, skipping its prerequisites installer.",
+  "useWhen": "The Epic Games Launcher opens blank or black, stutters when scrolling, or keeps trying to install prerequisites.",
+  "priority": 10,
   "scope": {
     "containers": "all",
     "platforms": [
@@ -21,10 +21,26 @@
     ]
   },
   "fixes": {
+    "graphics": {
+      "prefer": [
+        "dxmt",
+        "dxvk"
+      ],
+      "avoid": [
+        "d3dmetal"
+      ],
+      "retryOnUpdate": true
+    },
     "arguments": {
       "append": [
-        "-SkipBuildPatchPrereq"
+        "-SkipBuildPatchPrereq",
+        "-dx11",
+        "-browserframerate=60"
       ]
+    },
+    "wine": {
+      "scrollMode": "smooth",
+      "windowsVersion": "win10"
     },
     "notes": [
       "Epic's new setup program draws its window with WebView2, which doesn't draw under Wine yet, so Cell installs the launcher with Epic's classic installer package instead."

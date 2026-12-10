@@ -44,9 +44,9 @@ struct ContainerView: View {
                 Button(role: .destructive) {
                     model.pendingDeletion = container
                 } label: {
-                    Label("Delete Translation Layer", systemImage: "trash")
+                    Label("Delete Compatibility Layer", systemImage: "trash")
                 }
-                .help("Delete this translation layer and everything in it…")
+                .help("Delete this compatibility layer and everything in it…")
             }
         }
         .task(id: StorageTaskID(container: container.id, revision: storageRevision, apps: model.apps(in: container).count)) {
@@ -99,7 +99,7 @@ struct ContainerOverview: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
                 if container.platform == .windows && model.runtime(for: container) == nil {
-                    SectionCard("This translation layer needs a Wine engine", systemImage: "exclamationmark.triangle") {
+                    SectionCard("This compatibility layer needs a Wine engine", systemImage: "exclamationmark.triangle") {
                         Text("Install or import one in Engine; Cell will use it automatically.").foregroundStyle(.secondary)
                         Button("Open Engine") { model.selection = .engines }.buttonStyle(.borderedProminent)
                     }

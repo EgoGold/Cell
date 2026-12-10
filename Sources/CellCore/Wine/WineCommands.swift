@@ -29,9 +29,35 @@ public enum WineEnvironment {
             env["GST_PLUGIN_SCANNER_1_0"] = gstreamer.appendingPathComponent("libexec/gstreamer-1.0/gst-plugin-scanner").path
             env["GST_REGISTRY_1_0"] = CellPaths.caches.appendingPathComponent("gstreamer-\(runtime.id).bin").path
         }
+        // CrossOver-derived Wine 11 engines look up `CX_LIBVULKAN` (defaulting to a hardcoded /Applications/CrossOver.app
+        // path), while Sikarugir engines dlopen `libvulkan.1.dylib` even when only `Frameworks/libMoltenVK.dylib` is bundled.
+        // Point both `CX_LIBVULKAN` and `CELL_MOLTENVK_PATH` (fallback in `cell_dlopen`) to the runtime's bundled MoltenVK.
+        if let moltenVK = moltenVKLibrary(runtime: runtime, flavorRoot: flavorRoot) {
+            env["CELL_MOLTENVK_PATH"] = moltenVK.path
+            env["CX_LIBVULKAN"] = moltenVK.path
+        }
+        let d3dmetalFramework = flavorRoot.appendingPathComponent("lib/external/D3DMetal.framework/D3DMetal")
+        let d3dmetalUnix = flavorRoot.appendingPathComponent("lib/wine/x86_64-unix/d3d11.so")
+        if FileManager.default.fileExists(atPath: d3dmetalFramework.path),
+           FileManager.default.fileExists(atPath: d3dmetalUnix.path) {
+            env["D3DMETAL_FRAMEWORK_PATH"] = d3dmetalFramework.path
+        }
         env["DYLD_FALLBACK_LIBRARY_PATH"] = libraryPaths.joined(separator: ":")
         env["DYLD_FALLBACK_FRAMEWORK_PATH"] = frameworkPaths.joined(separator: ":")
         return env
+    }
+
+    /// `libMoltenVK.dylib` (or `libvulkan.1.dylib`) bundled with an engine.
+    static func moltenVKLibrary(runtime: WineRuntime, flavorRoot: URL) -> URL? {
+        let candidates = [
+            runtime.directory.appendingPathComponent("Frameworks/libMoltenVK.dylib"),
+            runtime.directory.appendingPathComponent("Frameworks/moltenvkcx/libMoltenVK.dylib"),
+            flavorRoot.appendingPathComponent("lib/libMoltenVK.dylib"),
+            runtime.wineRoot.appendingPathComponent("lib/libMoltenVK.dylib"),
+            flavorRoot.appendingPathComponent("lib/libvulkan.1.dylib"),
+            runtime.wineRoot.appendingPathComponent("lib/libvulkan.1.dylib"),
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// `GStreamer.framework/Versions/1.0` bundled with an engine (Sikarugir: next to Wine; Gcenx: in Wine's lib).
@@ -85,13 +111,10 @@ public enum WineEnvironment {
         // Graphics.
         if settings.metalHUD { env["MTL_HUD_ENABLED"] = "1" }
         if settings.advertiseAVX { env["ROSETTA_ADVERTISE_AVX"] = "1" }
-        for (key, value) in backendEnvironment(settings: settings, backend: backend) { env[key] = value }
+        for (key, value) in backendEnvironment(settings: settings, backend: backend, isGame: app?.isGame ?? true) { env[key] = value }
 
         // DLL overrides passed in the environment apply to this process and its children.
-        var overrides = ["winemenubuilder.exe": "d"]
-        for (dll, mode) in settings.dllOverrides { overrides[dll] = mode }
-        for (dll, mode) in dllOverrides { overrides[dll] = mode }
-        env["WINEDLLOVERRIDES"] = overrides.keys.sorted().map { "\($0)=\(overrides[$0]!.isEmpty ? "d" : overrides[$0]!)" }.joined(separator: ";")
+        env["WINEDLLOVERRIDES"] = dllOverrideList(settings: settings, appOverrides: dllOverrides)
 
         // Web views (Microsoft Edge WebView2) draw in their own process without the GPU process (see WebView2).
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = WebView2.browserArguments
@@ -107,6 +130,7 @@ public enum WineEnvironment {
         env["CELL_REPLAY_MAC_FOCUS"] = runtime.canReplayMacFocus ? "1" : "0"
         env.removeValue(forKey: "CELL_SIMS_DISPLAY_OPTIONS")
         if let app, let program = app.windowsPath.flatMap(ProgramSettings.programName) {
+            applyVerticalSync(for: app, in: container, backend: backend, program: program, to: &env)
             env.merge(ProgramSettings.focusRecoveryVariables(for: app, fixes: fixes, program: program)) { _, new in new }
             env.merge(ProgramSettings.fullscreenVariables(for: app, in: container, fixes: fixes, program: program)) { _, new in new }
             for (key, value) in ProgramSettings.gameHotkeyVariables(for: app, program: program) { env[key] = value }
@@ -123,14 +147,41 @@ public enum WineEnvironment {
 
 
 extension WineEnvironment {
+    static func dllOverrideList(settings: ContainerSettings, appOverrides: [String: String]) -> String {
+        var overrides = ["winemenubuilder.exe": "d"]
+        overrides.merge(settings.dllOverrides) { _, new in new }
+        overrides.merge(appOverrides) { _, new in new }
+        return overrides.sorted(by: { $0.key < $1.key })
+            .map { "\($0.key)=\($0.value.isEmpty ? "d" : $0.value)" }.joined(separator: ";")
+    }
+
+    static func verticalSync(for app: AppEntry, in container: Container) -> Bool? {
+        app.settings.verticalSync ?? (app.isGame ? nil : container.settings.verticalSyncForApps)
+    }
+
+    static func applyVerticalSync(for app: AppEntry, in container: Container, backend: GraphicsBackend?,
+                                  program: String, to env: inout [String: String]) {
+        guard let enabled = verticalSync(for: app, in: container) else { return }
+        switch backend {
+        case .dxvk:
+            env["CELL_DXVK_VSYNC"] = enabled ? "1" : "0"
+            env["CELL_DXVK_VSYNC_PROGRAM"] = program
+        case .dxmt, .d3dmetal:
+            env["CELL_METAL_VSYNC"] = enabled ? "1" : "0"
+            env["CELL_METAL_VSYNC_PROGRAM"] = program
+        default:
+            break // Wine's Mac driver reads its per-executable registry settings.
+        }
+    }
+
     /// Variables a graphics engine reads (DXMT's frame limit and MetalFX, D3DMetal's MetalFX and ray tracing).
     static let vulkanGPUVariable = "CELL_VULKAN_GPU"
 
-    static func backendEnvironment(settings: ContainerSettings, backend: GraphicsBackend?) -> [String: String] {
+    static func backendEnvironment(settings: ContainerSettings, backend: GraphicsBackend?, isGame: Bool = true) -> [String: String] {
         var env: [String: String] = [:]
         if backend == .dxmt {
             var config: [String] = []
-            if settings.frameRateLimit > 0 { config.append("d3d11.preferredMaxFrameRate=\(settings.frameRateLimit)") }
+            if isGame && settings.frameRateLimit > 0 { config.append("d3d11.preferredMaxFrameRate=\(settings.frameRateLimit)") }
             if settings.metalFXUpscaling {
                 env["DXMT_METALFX_SPATIAL_SWAPCHAIN"] = "1"
                 config.append("d3d11.metalSpatialUpscaleFactor=\(String(format: "%.2f", min(max(settings.metalFXScale, 1.0), 2.0)))")
@@ -251,18 +302,32 @@ public enum WineCommands {
         return serverHoldsLock(directory + "/lock")
     }
 
+    static func serverProcessID(in container: Container) -> pid_t? {
+        guard let directory = serverDirectory(for: container) else { return nil }
+        return lockOwner(of: directory + "/lock")
+    }
+
+    static func lockOwner(of path: String) -> pid_t? {
+        guard let lock = serverLock(path), lock.l_type != Int16(F_UNLCK), lock.l_pid > 0 else { return nil }
+        return lock.l_pid
+    }
+
     /// Whether some process holds the write lock wineserver takes on byte 0 of its lock file. When the file can't be
     /// checked, the socket's word counts (running).
     static func serverHoldsLock(_ path: String) -> Bool {
+        serverLock(path)?.l_type != Int16(F_UNLCK)
+    }
+
+    private static func serverLock(_ path: String) -> flock? {
         let fd = open(path, O_RDONLY)
-        guard fd >= 0 else { return true }
+        guard fd >= 0 else { return nil }
         defer { close(fd) }
         var lock = flock()
         lock.l_type = Int16(F_WRLCK)
         lock.l_whence = Int16(SEEK_SET)
         lock.l_start = 0
         lock.l_len = 1
-        guard fcntl(fd, F_GETLK, &lock) == 0 else { return true }
-        return lock.l_type != Int16(F_UNLCK)
+        guard fcntl(fd, F_GETLK, &lock) == 0 else { return nil }
+        return lock
     }
 }

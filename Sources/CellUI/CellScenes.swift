@@ -59,7 +59,8 @@ public struct CellScenes: Scene {
         guard let url = Bundle.main.url(forResource: "StatusIcon", withExtension: "png")
                 ?? CellPaths.bundledResource("Resources/StatusIcon.png"),
               let image = NSImage(contentsOf: url) else { return nil }
-        image.size = NSSize(width: 14, height: 14)
+        let scale = 14 / max(image.size.width, image.size.height)
+        image.size = NSSize(width: image.size.width * scale, height: image.size.height * scale)
         image.isTemplate = true
         return image
     }()
@@ -67,18 +68,16 @@ public struct CellScenes: Scene {
     public var body: some Scene {
         WindowGroup("Cell", id: "main") {
             RootView(model: model)
+                .environment(\.locale, model.settings.interfaceLanguage.locale())
         }
         .defaultSize(width: 1180, height: 760)
         // The main window opens at every launch, even when macOS restored a session without windows (Cell then sat
         // in the Dock with nothing to click).
         .defaultLaunchBehavior(.presented)
         .commands {
-            // Cell's own settings are called Preferences (the menu bar icon has the same item).
-            CommandGroup(replacing: .appSettings) {
-                SettingsLink { Text("Preferences…") }.keyboardShortcut(",")
-            }
+            PreferencesCommands()
             CommandGroup(replacing: .newItem) {
-                Button("New Translation Layer…") { model.showNewContainer = true }.keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("New Compatibility Layer…") { model.showNewContainer = true }.keyboardShortcut("n", modifiers: [.command, .shift])
                 Button("Add Program or Installer…") {
                     model.open(Panels.chooseFiles(title: "Choose a Windows program or installer",
                                                   extensions: ["exe", "msi", "lnk"], multiple: true))
@@ -99,18 +98,25 @@ public struct CellScenes: Scene {
             }
         }
 
-        Settings {
+        Window("Preferences", id: "preferences") {
             PreferencesView(model: model)
+                .environment(\.locale, model.settings.interfaceLanguage.locale())
         }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .windowResizability(.contentSize)
+        .commandsRemoved()
 
         // A running virtual machine's display.
         WindowGroup("Virtual Machine", id: "vm", for: UUID.self) { $machineID in
             VirtualMachineWindow(model: model, machineID: machineID)
+                .environment(\.locale, model.settings.interfaceLanguage.locale())
         }
         .defaultSize(width: 1280, height: 820)
 
         MenuBarExtra {
             MenuBarContent(model: model)
+                .environment(\.locale, model.settings.interfaceLanguage.locale())
         } label: {
             if let icon = Self.statusIcon {
                 Image(nsImage: icon)
@@ -121,8 +127,20 @@ public struct CellScenes: Scene {
     }
 }
 
+private struct PreferencesCommands: Commands {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        CommandGroup(replacing: .appSettings) {
+            Button("Preferences…") { openWindow(id: "preferences") }
+                .keyboardShortcut(",", modifiers: .command)
+        }
+    }
+}
+
 struct MenuBarContent: View {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let running = model.apps.filter { model.isRunning($0) }
@@ -143,28 +161,31 @@ struct MenuBarContent: View {
         }
         Divider()
         Button("Open Cell") { model.showMainWindow() }
-        SettingsLink { Text("Preferences…") }.keyboardShortcut(",")
+        Button("Preferences…") {
+            NSApp.activate()
+            openWindow(id: "preferences")
+        }
         Button("Quit Cell") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
-/// Cell's settings as a page in the main window (the same settings as Cell ▸ Settings…).
+/// Cell's preferences as a page in the main window for design snapshots.
 struct SettingsPage: View {
     let model: AppModel
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
-                Text("Settings").font(.largeTitle.weight(.bold))
+                Text("Preferences").font(.largeTitle.weight(.bold))
                 GeneralSettingsForm(model: model)
                     .frame(maxWidth: 700)
-                Text("Each translation layer has its own settings (display, input, language, Steam) on its page.")
+                Text("Each compatibility layer has its own settings (display, input, language, Steam) on its page.")
                     .foregroundStyle(.secondary)
             }
             .padding(24)
             .frame(maxWidth: 900, alignment: .leading)
         }
-        .navigationTitle("Settings")
+        .navigationTitle("Preferences")
     }
 }
 
@@ -177,7 +198,11 @@ struct PreferencesView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
 
             VStack(spacing: 10) {
-                Image(systemName: "shippingbox.fill").font(.system(size: 48)).foregroundStyle(Color.accentColor)
+                Image(nsImage: NSApplication.shared.applicationIconImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 64, height: 64)
+                    .accessibilityHidden(true)
                 Text("Cell").font(.title.weight(.bold))
                 Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3") preview").foregroundStyle(.secondary)
                 Text("Built on Wine, DXMT, D3DMetal (Apple Game Porting Toolkit), DXVK, MoltenVK and Apple's Virtualization framework.")
@@ -186,7 +211,7 @@ struct PreferencesView: View {
             .padding(30)
             .tabItem { Label("About", systemImage: "info.circle") }
         }
-        .frame(width: 560, height: 380)
+        .frame(width: 560, height: 420)
     }
 }
 
@@ -195,6 +220,14 @@ struct GeneralSettingsForm: View {
 
     var body: some View {
             Form {
+                Picker("Cell language", selection: Binding(
+                    get: { model.settings.interfaceLanguage },
+                    set: { language in model.updateSettings { $0.interfaceLanguage = language } })) {
+                    Text("Auto (Use System Language)").tag(InterfaceLanguage.automatic)
+                    Text(verbatim: "English").tag(InterfaceLanguage.english)
+                    Text(verbatim: "Español").tag(InterfaceLanguage.spanish)
+                    Text(verbatim: "简体中文").tag(InterfaceLanguage.simplifiedChinese)
+                }
                 Picker("Add to Applications puts apps in", selection: Binding(
                     get: { model.settings.shortcutDestination },
                     set: { value in model.updateSettings { $0.shortcutDestination = value } })) {
@@ -213,11 +246,23 @@ struct GeneralSettingsForm: View {
                 Toggle("Try another graphics engine when a game crashes on start", isOn: Binding(
                     get: { model.settings.autoFallback },
                     set: { value in model.updateSettings { $0.autoFallback = value } }))
+                Toggle("Automatically switch audio output when headphones or speakers are plugged in", isOn: Binding(
+                    get: { model.settings.autoSwitchAudioOutput },
+                    set: { value in model.updateSettings { $0.autoSwitchAudioOutput = value } }))
+                Toggle("Automatically record memory usage while games run", isOn: Binding(
+                    get: { model.settings.autoRecordMemory },
+                    set: { value in model.updateSettings { $0.autoRecordMemory = value } }))
                 Toggle("Show hidden apps in the Library", isOn: Binding(
                     get: { model.settings.showHiddenApps },
                     set: { value in model.updateSettings { $0.showHiddenApps = value } }))
                 LabeledContent("Data folder") {
                     Button("Show in Finder") { NSWorkspace.shared.open(CellPaths.root) }
+                }
+                LabeledContent("Setup") {
+                    Button("Open Setup") {
+                        model.selection = .setup
+                        model.showMainWindow()
+                    }
                 }
             }
             .formStyle(.grouped)

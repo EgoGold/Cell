@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.train-sim-world-3",
+  "name": "Train Sim World 3",
+  "version": "1.0.0",
+  "author": "Cell",
+  "summary": "Runs Train Sim World 3 on Sikarugir (Wine 10) with D3DMetal and point resolution to prevent the Wine 11 startup access violation.",
+  "useWhen": "Train Sim World 3 crashes on startup with UE4-TS2Prototype EXCEPTION_ACCESS_VIOLATION.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1944790" },
+      { "executable": "TS2Prototype*.exe" }
+    ]
+  },
+  "fixes": {
+    "engine": { "prefer": ["crossover"] },
+    "graphics": { "prefer": ["d3dmetal", "dxmt"] },
+    "wine": { "highResolution": false, "nativeResolution": false, "windowsVersion": "win10" }
+  }
+}

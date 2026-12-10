@@ -57,6 +57,8 @@ public struct WineRuntime: Codable, Identifiable, Hashable, Sendable {
     public var hasGecko: Bool
     /// Relative path of the Wine loader inside `wine/`, e.g. `bin/wine` or `bin/wine64`.
     public var loaderRelativePath: String
+    /// Compatibility engines with game-specific changes belong to one translation layer.
+    public var containerScope: UUID? = nil
 
     public init(id: String, name: String, version: String, origin: RuntimeOrigin, originDescription: String) {
         self.id = id
@@ -91,12 +93,17 @@ public struct WineRuntime: Codable, Identifiable, Hashable, Sendable {
         hasMono = c.value(.hasMono, default: false)
         hasGecko = c.value(.hasGecko, default: false)
         loaderRelativePath = c.value(.loaderRelativePath, default: "bin/wine")
+        containerScope = c.value(.containerScope, default: nil)
     }
 
     public var directory: URL { CellPaths.runtimes.appendingPathComponent(id, isDirectory: true) }
     public var wineRoot: URL { directory.appendingPathComponent("wine", isDirectory: true) }
     public var flavorsDirectory: URL { directory.appendingPathComponent("flavors", isDirectory: true) }
     public var metadataURL: URL { directory.appendingPathComponent("runtime.json") }
+
+    public func isAvailable(in containerID: UUID?) -> Bool {
+        containerScope == nil || containerScope == containerID
+    }
 
     public func bundled(_ kind: ComponentKind) -> BundledComponent? { bundledComponents.first { $0.kind == kind } }
 
@@ -125,6 +132,7 @@ public struct WineRuntime: Codable, Identifiable, Hashable, Sendable {
         case "crossover": return isCrossOverBased
         case "upstream": return !isCrossOverBased
         case "bundled-dxmt": return baseBackend == .dxmt
+        case "highball-horizon": return HorizonCompatibility.supports(self)
         default: return true
         }
     }
@@ -210,11 +218,35 @@ public struct CatalogEntry: Codable, Identifiable, Hashable, Sendable {
     public var recommended: Bool
 }
 
+public enum InterfaceLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case automatic, english, spanish, simplifiedChinese
+
+    public var id: String { rawValue }
+
+    public func locale(preferredLanguages: [String] = Locale.preferredLanguages) -> Locale {
+        switch self {
+        case .english: return Locale(identifier: "en")
+        case .spanish: return Locale(identifier: "es")
+        case .simplifiedChinese: return Locale(identifier: "zh-Hans")
+        case .automatic:
+            for identifier in preferredLanguages {
+                let language = Locale(identifier: identifier).language.languageCode?.identifier
+                if language == "en" || language == "es" { return Locale(identifier: identifier) }
+                if language == "zh" { return Locale(identifier: "zh-Hans") }
+            }
+            return Locale(identifier: "en")
+        }
+    }
+}
+
 /// App-wide preferences.
 public struct CellSettings: Codable, Hashable, Sendable {
+    public var interfaceLanguage: InterfaceLanguage = .automatic
     public var shortcutDestination: ShortcutDestination = .applications
     public var customShortcutFolder: String?
     public var autoFallback: Bool = true
+    public var autoSwitchAudioOutput: Bool = true
+    public var autoRecordMemory: Bool = false
     public var defaultContainerID: UUID?
     public var confirmBeforeSteamRestart: Bool = false
     public var showHiddenApps: Bool = false
@@ -240,9 +272,12 @@ public struct CellSettings: Codable, Hashable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CellSettings()
+        interfaceLanguage = c.value(.interfaceLanguage, default: d.interfaceLanguage)
         shortcutDestination = c.value(.shortcutDestination, default: d.shortcutDestination)
         customShortcutFolder = c.value(.customShortcutFolder, default: d.customShortcutFolder)
         autoFallback = c.value(.autoFallback, default: d.autoFallback)
+        autoSwitchAudioOutput = c.value(.autoSwitchAudioOutput, default: d.autoSwitchAudioOutput)
+        autoRecordMemory = c.value(.autoRecordMemory, default: d.autoRecordMemory)
         defaultContainerID = c.value(.defaultContainerID, default: d.defaultContainerID)
         confirmBeforeSteamRestart = c.value(.confirmBeforeSteamRestart, default: d.confirmBeforeSteamRestart)
         showHiddenApps = c.value(.showHiddenApps, default: d.showHiddenApps)

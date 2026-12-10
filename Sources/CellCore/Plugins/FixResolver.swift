@@ -67,6 +67,7 @@ public struct ResolvedFixes: Sendable {
     public var minimumWineVersion: String?
     public var preferBackends: [GraphicsBackend] = []
     public var avoidBackends: [GraphicsBackend] = []
+    var graphicsFailureProfile: String?
     public var arguments: [String] = []
     public var argumentsByBackend: [GraphicsBackend: [String]] = [:]
     public var environment: [String: String] = [:]
@@ -84,9 +85,12 @@ public struct ResolvedFixes: Sendable {
     public var cursorCapture: CursorCaptureMethod?
     public var lockWindowWhenCaptured: Bool?
     public var recoverInputOnFocus: Bool?
+    public var requiresSystemText: Bool?
     public var keyMappings: [String: String] = [:]
     public var steamOverlay: OverlayMode?
     public var preferGameExecutable: Bool?
+    public var requireSignedInSteamClient: Bool?
+    public var keepRunningSteamClient: Bool?
     public var steamClientArguments: [String] = []
     public var steamLaunchArguments: [String] = []
     public var steamCompatibilityLaunchers: [String] = []
@@ -189,6 +193,9 @@ public enum FixResolver {
             for avoid in (graphics.avoid ?? []).compactMap(GraphicsBackend.init(rawValue:)) where !result.avoidBackends.contains(avoid) {
                 result.avoidBackends.append(avoid)
             }
+            if graphics.retryOnUpdate == true {
+                result.graphicsFailureProfile = "\(plugin.id)@\(plugin.manifest.version)"
+            }
         }
         if let arguments = fixes.arguments {
             appendGroup(arguments.append ?? [], to: &result.arguments)
@@ -221,10 +228,13 @@ public enum FixResolver {
             if let capture = wine.cursorCapture.flatMap(CursorCaptureMethod.init(rawValue:)) { result.cursorCapture = capture }
             if let lock = wine.lockWindowWhenCaptured { result.lockWindowWhenCaptured = lock }
             if let recover = wine.recoverInputOnFocus { result.recoverInputOnFocus = recover }
+            if let reqText = wine.requiresSystemText { result.requiresSystemText = reqText }
         }
         if let steam = fixes.steam {
             if let overlay = steam.overlay.flatMap(OverlayMode.init(rawValue:)) { result.steamOverlay = overlay }
             if let preferGame = steam.preferGameExecutable { result.preferGameExecutable = preferGame }
+            if let requireClient = steam.requireSignedInClient { result.requireSignedInSteamClient = requireClient }
+            if let keepClient = steam.keepRunningClient { result.keepRunningSteamClient = keepClient }
             result.steamClientArguments += (steam.clientArguments ?? []).filter { !result.steamClientArguments.contains($0) }
             if let arguments = steam.launchArguments {
                 appendGroup(arguments, to: &result.steamLaunchArguments)

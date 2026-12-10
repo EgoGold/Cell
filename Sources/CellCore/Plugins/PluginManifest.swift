@@ -154,6 +154,8 @@ public struct GraphicsFix: Codable, Hashable, Sendable {
     /// Backends in order of preference: d3dmetal, dxmt, dxvk, wined3d.
     public var prefer: [String]?
     public var avoid: [String]?
+    /// Reconsider learned graphics failures when this compatibility profile changes version.
+    public var retryOnUpdate: Bool?
 }
 
 public struct ArgumentsFix: Codable, Hashable, Sendable {
@@ -196,6 +198,8 @@ public struct WineFix: Codable, Hashable, Sendable {
     public var cursorCapture: String?
     public var lockWindowWhenCaptured: Bool?
     public var recoverInputOnFocus: Bool?
+    /// Requires Wine GDI/system text rendering (classic GUI apps such as Delphi/WinForms tools).
+    public var requiresSystemText: Bool?
     /// Keys to remap for this program, such as "Left": "A". Names refer to physical keys.
     public var keyMappings: [String: String]?
 }
@@ -208,6 +212,10 @@ public struct SteamFix: Codable, Hashable, Sendable {
     public var launchArguments: [String]?
     /// Prefer the installed game executable when Steam's launcher fails.
     public var preferGameExecutable: Bool?
+    /// The directly launched game calls Steam APIs during startup and needs a signed-in client first.
+    public var requireSignedInClient: Bool?
+    /// Keep the signed-in Steam client on its current Wine engine when a compatible launch is unavailable.
+    public var keepRunningClient: Bool?
     /// The publisher bootstrap executables that must use the same minimum Wine version as the game.
     public var compatibilityLaunchers: [String]?
 }
@@ -219,6 +227,8 @@ public struct IniEdit: Codable, Hashable, Sendable {
     public var set: [String: String]
     /// Create the file if it does not exist (default false).
     public var create: Bool?
+    /// Also prepare the file before Steam can launch this game from its library.
+    public var prepareForSteam: Bool?
 }
 
 public struct FileCopy: Codable, Hashable, Sendable {

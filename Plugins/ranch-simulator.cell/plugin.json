@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.ranch-simulator",
+  "name": "Ranch Simulator",
+  "version": "1.6.0",
+  "author": "Cell",
+  "summary": "Starts the game directly after Steam signs in, with the Steam overlay disabled.",
+  "useWhen": "Ranch Simulator crashes at startup or stutters on Retina displays.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1119730" },
+      { "executable": "Ranch_Simulator*.exe" }
+    ]
+  },
+  "fixes": {
+    "dllOverrides": {
+      "d3d11": "builtin",
+      "dxgi": "builtin"
+    },
+    "graphics": {
+      "prefer": ["d3dmetal", "dxmt"],
+      "retryOnUpdate": true
+    },
+    "steam": {
+      "preferGameExecutable": true,
+      "requireSignedInClient": true,
+      "keepRunningClient": true,
+      "overlay": "disabled"
+    },
+    "environment": {
+      "set": {
+        "ROSETTA_ADVERTISE_AVX": "1"
+      },
+      "whenBackend": {
+        "d3dmetal": { "D3DM_ENABLE_METALFX": "1", "D3DM_SUPPORT_DXR": "0" }
+      }
+    },
+    "ini": [
+      {
+        "file": "{localAppData}/Ranch_Simulator/Saved/Config/Windows/Engine.ini",
+        "section": "SystemSettings",
+        "create": true,
+        "prepareForSteam": true,
+        "set": {
+          "r.ScreenPercentage": "67",
+          "r.ShadowQuality": "2",
+          "r.SSR.Quality": "0",
+          "r.Lumen.HardwareRayTracing": "0",
+          "r.Lumen.DiffuseIndirect.Allow": "0",
+          "r.Lumen.Reflections.Allow": "0",
+          "r.Shadow.Virtual.Enable": "0",
+          "r.VolumetricCloud": "0",
+          "r.VolumetricFog": "0"
+        }
+      }
+    ],
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": true,
+      "mouseWarp": "enable",
+      "recoverInputOnFocus": true
+    }
+  }
+}

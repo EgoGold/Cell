@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-0.3.0--beta-orange?style=flat-square" />
+  <img alt="Version" src="https://img.shields.io/badge/version-0.3.1--beta-orange?style=flat-square" />
   <img alt="Platform" src="https://img.shields.io/badge/macOS-15.0%2B%20(Apple%20Silicon)-blue?style=flat-square" />
   <img alt="Language" src="https://img.shields.io/badge/Swift-6.0%20%2F%20SwiftUI-F05138?style=flat-square" />
   <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-green?style=flat-square" />
@@ -74,7 +74,7 @@ arch -x86_64 /usr/bin/true && echo "Rosetta 2 is installed"
 If it prompts or returns an error, install Rosetta 2 with:
 
 ```bash
-softwareupdate --install-rosetta --agree-to-license
+softwareupdate --install-rosetta
 ```
 
 ### Step 2: Install Cell (Beta)
@@ -90,20 +90,26 @@ softwareupdate --install-rosetta --agree-to-license
 ### Step 3: Set Up Apple Game Porting Toolkit (D3DMetal) *(Recommended for DirectX 12)*
 Because **D3DMetal** is proprietary Apple software, Cell cannot bundle or download it for you. To enable DirectX 12 games:
 1. Sign in with a free Apple ID at [Apple Developer Downloads](https://developer.apple.com/download/all/) and search for **Game Porting Toolkit**.
-2. Download the Game Porting Toolkit `.dmg` into your `~/Downloads` folder (keep the `.dmg` there—no need to extract it manually).
-3. When you run **Set Up Everything** on first launch, Cell automatically detects the `.dmg` in `~/Downloads` (or any D3DMetal already inside CrossOver / Porting Kit / Whisky on your Mac) and imports it.
+2. Download Apple’s Windows evaluation environment `.dmg` into your `~/Downloads` folder. You can leave it there unopened.
+3. Choose **Run Setup**. Cell looks for the disk image in Downloads and copies D3DMetal into its own data folder. Once the import succeeds, you can delete the disk image.
 4. You can also import it anytime later via **Engines → Import D3DMetal…** in the app, or from the CLI:
    ```bash
    cell import-d3dmetal ~/Downloads/Game_Porting_Toolkit_*.dmg
    ```
 
 ### Step 4: First-Run Setup & Adding Apps
-1. **One-Click Setup:** Open Cell and click **Set Up Everything** to download and configure Wine, DXMT, your default container, Steam, and Visual C++ runtimes.
+1. Open Cell. On Apple silicon, select **Install Rosetta** if needed and follow the instructions shown by Apple. Choose **Run Setup** to configure Wine, DXMT, Steam, and the Visual C++ runtimes in **Games & Apps**.
 2. **Add Windows Software or Games:**
    - **Installers:** Drag and drop any `.exe` or `.msi` onto Cell.
    - **Import Folder (Portable / Pre-installed Apps):** Click **+ → Add App Folder…** (or drag a whole game/app folder into a container) to clone it into `C:\Games\` and auto-detect the main executable.
    - **Steam:** Install Steam with one click inside the container; installed games and artwork sync automatically to Home.
    - **Migrate Existing Bottles:** Import CrossOver, Porting Kit, or Whisky bottles during setup, or drop an existing `steam.exe` onto Cell.
+
+### Forza Horizon 4 and 5
+
+The built-in profiles use the same **Games & Apps** compatibility layer and Steam installation. On first use, Cell downloads its checksummed Highball Wine build and the title’s Direct3D 12 fix. Import D3DMetal from Apple before launching. Horizon 4’s Xbox sign-in repair is specific to Steam build `12772551` and Cell backs up the original file. Horizon 5’s renderer was developed for D3DMetal 4 and remains experimental.
+
+[Horizon 4 reproduction](https://github.com/gauthierpiarrette/highball/issues/268) · [Horizon 5 fix and source](https://github.com/Andytizer/fh5-crossover-steam-fix/releases/tag/v1.0.1)
 
 ---
 

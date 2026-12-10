@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.transport-fever-2",
+  "name": "Transport Fever 2",
+  "version": "1.2.0",
+  "author": "Cell",
+  "summary": "Repairs cropped automatic display modes and uses a Vulkan configuration for sustained gameplay.",
+  "useWhen": "Transport Fever 2 opens cropped, fails to start, or loses mouse focus.",
+  "priority": 10,
+  "match": {
+    "any": [
+      { "steamAppID": "1066780" },
+      { "executable": "TransportFever2.exe" }
+    ]
+  },
+  "fixes": {
+    "environment": {
+      "set": { "MVK_CONFIG_USE_COMMAND_POOLING": "0" }
+    },
+    "graphics": {
+      "retryOnUpdate": true
+    },
+    "dllOverrides": {
+      "GFSDK_Aftermath_Lib.x64": "native"
+    },
+    "wine": {
+      "highResolution": false,
+      "nativeResolution": false,
+      "startFullscreen": true,
+      "cursorCapture": "confinement",
+      "lockWindowWhenCaptured": false,
+      "recoverInputOnFocus": true
+    }
+  }
+}

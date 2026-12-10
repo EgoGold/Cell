@@ -1,7 +1,7 @@
 import SwiftUI
 import CellCore
 
-/// All plugins: what they fix, where they apply (every translation layer or chosen ones), and adding new ones.
+/// All plugins: what they fix, where they apply (every compatibility layer or chosen ones), and adding new ones.
 struct PluginsView: View {
     let model: AppModel
     @State private var selectedID: String?
@@ -61,7 +61,7 @@ struct PluginsView: View {
                     PluginDetail(model: model, plugin: plugin, edit: { editing = plugin })
                 } else {
                     EmptyStateView(title: "Plugins fix games", systemImage: "puzzlepiece.extension",
-                                   message: "A plugin recognizes a game by its Steam app ID, program, engine or version and applies fixes: graphics engine, launch arguments, registry values, settings files and more. Plugins apply in every translation layer unless you choose some; each layer also has its own Plugins tab.",
+                                   message: "A plugin recognizes a game by its Steam app ID, program, engine or version and applies fixes: graphics engine, launch arguments, registry values, settings files and more. Plugins apply in every compatibility layer unless you choose some; each layer also has its own Plugins tab.",
                                    actionTitle: "Import Plugin…", action: addGlobalPlugin)
                 }
             }
@@ -69,7 +69,7 @@ struct PluginsView: View {
         }
         .navigationTitle("Plugin")
         .dropDestination(for: URL.self) { urls, _ in model.importDroppedPlugins(urls) } isTargeted: { isDropTargeted = $0 }
-        .overlay { if isDropTargeted { PluginDropOverlay(text: "Drop to add the plugin to every translation layer") } }
+        .overlay { if isDropTargeted { PluginDropOverlay(text: "Drop to add the plugin to every compatibility layer") } }
         .toolbar {
             ToolbarItemGroup {
                 Button(action: addGlobalPlugin) { Label("Import", systemImage: "square.and.arrow.down") }
@@ -264,7 +264,7 @@ private struct PluginDetail: View {
     }
 }
 
-/// Every translation layer, or only the chosen ones (with a switch per layer).
+/// Every compatibility layer, or only the chosen ones (with a switch per layer).
 struct PluginScopeCard: View {
     let model: AppModel
     let plugin: InstalledPlugin
@@ -278,7 +278,7 @@ struct PluginScopeCard: View {
                 set: { everywhere in
                     model.setPluginScope(plugin, containers: everywhere ? nil : Set(layers.filter { model.isPluginActive(plugin, in: $0) }.map(\.id)))
                 })) {
-                Text("Every translation layer").tag(true)
+                Text("Every compatibility layer").tag(true)
                 Text("Only the layers I choose").tag(false)
             }
             .pickerStyle(.radioGroup)
@@ -289,13 +289,13 @@ struct PluginScopeCard: View {
                 }
             }
             if plugin.isChosenPerLayer {
-                Text("This plugin asks to be turned on per translation layer.").font(.caption).foregroundStyle(.secondary)
+                Text("This plugin asks to be turned on per compatibility layer.").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 }
 
-/// A translation layer's own plugins: the ones fixing its apps first, with a switch for this layer only.
+/// A compatibility layer's own plugins: the ones fixing its apps first, with a switch for this layer only.
 struct ContainerPluginsView: View {
     let model: AppModel
     let container: Container
@@ -309,7 +309,7 @@ struct ContainerPluginsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.spacing) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("Plugins fix specific games and apps. Switch one off here and it stays on in your other translation layers.")
+                    Text("Plugins fix specific games and apps. Switch one off here and it stays on in your other compatibility layers.")
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Add Plugin to This Layer…") {

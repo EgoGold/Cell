@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "dev.cell.game.grand-theft-auto-v-enhanced",
+  "name": "Grand Theft Auto V Enhanced",
+  "version": "1.2.0",
+  "author": "Cell",
+  "summary": "Uses D3DMetal for GTA V Enhanced and Vulkan for Rockstar Games Launcher while keeping Steam's Wine loader.",
+  "useWhen": "Rockstar Games Launcher shows blank buttons or GTA V Enhanced crashes before opening its game window.",
+  "priority": 10,
+  "match": { "any": [{ "steamAppID": "3240220" }, { "executable": "GTA5_Enhanced.exe" }] },
+  "fixes": {
+    "engine": { "prefer": ["crossover"] },
+    "graphics": { "prefer": ["d3dmetal"] },
+    "wine": { "requiresSystemText": true, "startFullscreen": false },
+    "steam": {
+      "launchArguments": ["-nobattleye"],
+      "compatibilityLaunchers": [
+        "Rockstar-Games-Launcher.exe",
+        "PlayGTAV.exe",
+        "GTA5_Enhanced_BE.exe",
+        "LauncherPatcher.exe",
+        "Launcher.exe"
+      ]
+    }
+  }
+}
